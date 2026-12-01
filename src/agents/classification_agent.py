@@ -572,6 +572,7 @@ def _clean_single_line(text: str | None, fallback: str) -> str:
 
 
 class DataClassificationAgent(BaseAgent):
+    agent_name = "classification_agent"
     def classify(self, column_payload: dict) -> ClassificationResult:
         # Keep existing classify() method untouched for backward compatibility
         llm = build_llm(self.settings, self.key_vault)

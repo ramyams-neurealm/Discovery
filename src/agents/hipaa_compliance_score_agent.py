@@ -13,6 +13,7 @@ class HipaaFindingBatch(BaseModel):
 
 
 class HipaaComplianceScoreAgent(BaseAgent):
+    agent_name = "hipaa_compliance_score_agent"
     def evaluate(self, classifications: list[ClassificationResult]) -> tuple[list[HipaaFinding], HipaaScore]:
         phi_rows = [row for row in classifications if row.display_classification.value == "PHI"]
         self.logger.info(

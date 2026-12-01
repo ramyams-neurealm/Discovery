@@ -92,6 +92,7 @@ from src.prompts.compliance_prompts import FRAMEWORK_PROMPTS
 
 
 class ComplianceAgent(BaseAgent):
+    agent_name = "compliance_agent"
     """Evaluates in-scope columns against statutory framework requirements."""
 
     def evaluate_framework(
