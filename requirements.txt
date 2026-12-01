@@ -10,6 +10,7 @@ langchain-core>=0.3,<1
 langchain-openai>=0.3,<1
 langgraph>=0.6,<1
 python-json-logger>=3.3,<4
+logquill>=3.0.0,<4
 httpx>=0.28,<1
 pytest>=8.4,<9
 pytest-asyncio>=1.1,<2
