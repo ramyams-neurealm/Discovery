@@ -1797,6 +1797,22 @@ class DiscoveryRepository:
             result = connection.execute(query, {"connection_id": connection_id})
         return result.rowcount > 0
 
+    def reactivate_datasource_connection(self, connection_id: int) -> bool:
+        query = text("""
+            UPDATE demooc28.datasource_connections
+            SET is_active = TRUE
+            WHERE connection_id = :connection_id
+            AND is_active = FALSE
+        """)
+
+        with self.database.connect() as connection:
+            result = connection.execute(
+            query,
+            {"connection_id": connection_id},
+            )
+
+        return result.rowcount > 0
+
     def get_overview(self, run_id: UUID | str) -> dict[str, Any]:
         """Return high-level summary statistics for a discovery run."""
         base_query = text("""

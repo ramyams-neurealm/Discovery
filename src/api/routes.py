@@ -531,6 +531,39 @@ def deactivate_database_connection(
 
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
+@router.post(
+    "/connections/{connection_id}/reactivate",
+    status_code=status.HTTP_200_OK,
+)
+def reactivate_database_connection(
+    connection_id: int,
+    database: MetadataDatabase = Depends(get_database),
+) -> dict[str, Any]:
+    repository = _get_repository(database)
+
+    reactivated = repository.reactivate_datasource_connection(
+        connection_id
+    )
+
+    if not reactivated:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "error_code": "INACTIVE_CONNECTION_NOT_FOUND",
+                "message": (
+                    "An inactive datasource connection "
+                    "with this ID was not found."
+                ),
+            },
+        )
+
+    return {
+        "connection_id": connection_id,
+        "message": (
+            "Datasource connection reactivated "
+            "successfully."
+        ),
+    }
 
 @router.post("/discovery-runs", status_code=status.HTTP_202_ACCEPTED)
 def start_discovery_run(
