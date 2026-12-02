@@ -92,6 +92,7 @@ from src.prompts.compliance_prompts import FRAMEWORK_PROMPTS
 
 
 class ComplianceAgent(BaseAgent):
+    agent_name = "compliance_agent"
     """Evaluates in-scope columns against statutory framework requirements."""
 
     def evaluate_framework(
@@ -102,6 +103,9 @@ class ComplianceAgent(BaseAgent):
     ) -> FrameworkBatchOutput:
         """Evaluates columns for a single framework synchronously."""
         fw = framework_code.upper()
+        self.logger.info(
+            f"Evaluating framework {fw} for table {table_name} with {len(columns)} column(s)"
+        )
         system_prompt = FRAMEWORK_PROMPTS.get(
             fw,
             f"You are a regulatory compliance auditor for {fw}. Evaluate the columns and provide findings.",
@@ -140,11 +144,17 @@ class ComplianceAgent(BaseAgent):
                 "posture_signals": col.get("posture_signals", {}),
             })
 
-        result: FrameworkBatchOutput = (prompt | structured_llm).invoke({
-            "framework_code": fw,
-            "table_name": table_name,
-            "columns_payload": payload,
-        })
+        try:
+            result: FrameworkBatchOutput = (prompt | structured_llm).invoke({
+                "framework_code": fw,
+                "table_name": table_name,
+                "columns_payload": payload,
+            })
+        except Exception as error:
+            self.logger.error(
+                f"Compliance evaluation failed for framework {fw} on table {table_name}: {error}"
+            )
+            raise
 
         # Deterministically enforce table_name and framework_code on each finding
         if hasattr(result, "evaluations") and result.evaluations:
@@ -152,6 +162,10 @@ class ComplianceAgent(BaseAgent):
                 if not getattr(evaluation, "table_name", None):
                     evaluation.table_name = table_name
 
+        eval_count = len(result.evaluations) if hasattr(result, "evaluations") and result.evaluations else 0
+        self.logger.info(
+            f"Completed framework {fw} evaluation for table {table_name}: {eval_count} finding(s)"
+        )
         return result
 
     async def evaluate_framework_async(
@@ -161,6 +175,15 @@ class ComplianceAgent(BaseAgent):
         columns: list[dict[str, Any]],
     ) -> FrameworkBatchOutput:
         """Asynchronously runs the evaluation to allow concurrent execution."""
-        return await asyncio.to_thread(
-            self.evaluate_framework, framework_code, table_name, columns
+        self.logger.info(
+            f"Starting async compliance evaluation for framework {framework_code.upper()} on table {table_name}"
         )
+        try:
+            return await asyncio.to_thread(
+                self.evaluate_framework, framework_code, table_name, columns
+            )
+        except Exception as error:
+            self.logger.error(
+                f"Async compliance evaluation failed for framework {framework_code.upper()} on table {table_name}: {error}"
+            )
+            raise

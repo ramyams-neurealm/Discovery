@@ -572,6 +572,7 @@ def _clean_single_line(text: str | None, fallback: str) -> str:
 
 
 class DataClassificationAgent(BaseAgent):
+    agent_name = "classification_agent"
     def classify(self, column_payload: dict) -> ClassificationResult:
         # Keep existing classify() method untouched for backward compatibility
         llm = build_llm(self.settings, self.key_vault)
@@ -728,28 +729,40 @@ class DataClassificationAgent(BaseAgent):
             for i in range(0, len(columns), TABLE_BATCH_CHUNK_SIZE)
         ]
 
+        self.logger.info(
+            f"Classifying table {schema_name}.{table_name} with {len(columns)} columns across {len(chunks)} chunk(s)"
+        )
+
         classified_map: dict[str, ColumnClassificationItem] = {}
 
-        for chunk in chunks:
-            columns_payload = self._build_chunk_payload(chunk)
-            batch_response: TableClassificationBatchResult = chain.invoke({
-                "schema_name": schema_name,
-                "table_name": table_name,
-                "table_ddl": ctx_fields["table_ddl"],
-                "dependencies_json": ctx_fields["dependencies_json"],
-                "columns_json": json.dumps(columns_payload),
-            })
+        try:
+            for chunk in chunks:
+                columns_payload = self._build_chunk_payload(chunk)
+                batch_response: TableClassificationBatchResult = chain.invoke({
+                    "schema_name": schema_name,
+                    "table_name": table_name,
+                    "table_ddl": ctx_fields["table_ddl"],
+                    "dependencies_json": ctx_fields["dependencies_json"],
+                    "columns_json": json.dumps(columns_payload),
+                })
 
-            for item in batch_response.classifications:
-                classified_map[item.column_name.strip().lower()] = item
+                for item in batch_response.classifications:
+                    classified_map[item.column_name.strip().lower()] = item
+        except Exception as error:
+            self.logger.error(f"Table classification failed for {schema_name}.{table_name}: {error}")
+            raise
 
-        return self._finalize_table_results(
+        results = self._finalize_table_results(
             schema_name=schema_name,
             table_name=table_name,
             object_id=object_id,
             columns=columns,
             classified_map=classified_map,
         )
+        self.logger.info(
+            f"Completed classification for {schema_name}.{table_name}: {len(results)} column(s)"
+        )
+        return results
 
     async def classify_table_async(
         self,
@@ -789,6 +802,10 @@ class DataClassificationAgent(BaseAgent):
             for i in range(0, len(columns), TABLE_BATCH_CHUNK_SIZE)
         ]
 
+        self.logger.info(
+            f"Classifying table async {schema_name}.{table_name} with {len(columns)} columns across {len(chunks)} chunk(s)"
+        )
+
         async def _classify_chunk(chunk: list[dict[str, Any]]) -> TableClassificationBatchResult:
             payload = {
                 "schema_name": schema_name,
@@ -802,20 +819,28 @@ class DataClassificationAgent(BaseAgent):
                     return await chain.ainvoke(payload)
             return await chain.ainvoke(payload)
 
-        batch_responses = await asyncio.gather(*[_classify_chunk(chunk) for chunk in chunks])
+        try:
+            batch_responses = await asyncio.gather(*[_classify_chunk(chunk) for chunk in chunks])
+        except Exception as error:
+            self.logger.error(f"Async table classification failed for {schema_name}.{table_name}: {error}")
+            raise
 
         classified_map: dict[str, ColumnClassificationItem] = {}
         for batch_response in batch_responses:
             for item in batch_response.classifications:
                 classified_map[item.column_name.strip().lower()] = item
 
-        return self._finalize_table_results(
+        results = self._finalize_table_results(
             schema_name=schema_name,
             table_name=table_name,
             object_id=object_id,
             columns=columns,
             classified_map=classified_map,
         )
+        self.logger.info(
+            f"Completed async classification for {schema_name}.{table_name}: {len(results)} column(s)"
+        )
+        return results
 
     async def classify_tables_async(
         self,
@@ -835,6 +860,10 @@ class DataClassificationAgent(BaseAgent):
         semaphore = asyncio.Semaphore(max(1, concurrency))
         contexts = table_contexts or {}
 
+        self.logger.info(
+            f"Starting async classification for {len(tables_map)} table(s) with concurrency={max(1, concurrency)}"
+        )
+
         tasks = []
         for (schema_name, table_name, object_id), cols in tables_map.items():
             ctx = contexts.get((schema_name.strip().lower(), table_name.strip().lower()), {})
@@ -850,9 +879,17 @@ class DataClassificationAgent(BaseAgent):
                 )
             )
 
-        per_table_results = await asyncio.gather(*tasks)
+        try:
+            per_table_results = await asyncio.gather(*tasks)
+        except Exception as error:
+            self.logger.error(f"Async classification across {len(tables_map)} table(s) failed: {error}")
+            raise
 
         results: list[ClassificationResult] = []
         for table_results in per_table_results:
             results.extend(table_results)
+
+        self.logger.info(
+            f"Completed async classification across {len(tables_map)} table(s): {len(results)} column result(s)"
+        )
         return results

@@ -7,6 +7,8 @@ from src.tools.profiling_tools import profile_tables
 
 
 class MetadataDiscoveryProfilingAgent(BaseAgent):
+    agent_name = "metadata_profiling_agent"
+
     def __init__(self, settings, key_vault, repository: DiscoveryRepository):
         super().__init__(settings, key_vault)
         self.repository = repository
@@ -19,6 +21,9 @@ class MetadataDiscoveryProfilingAgent(BaseAgent):
         selected_objects: list[dict[str, str]] | None = None,
     ) -> dict:
         source_connector = source_connection
+        self.logger.info(
+            f"Starting metadata discovery and profiling for run_id={run_id}, connection_id={connection_id}"
+        )
         self.repository.update_run_status(
             run_id=run_id,
             status="RUNNING",
@@ -69,6 +74,11 @@ class MetadataDiscoveryProfilingAgent(BaseAgent):
 
             total_objects = len(saved_objects)
             total_columns = sum(len(item.get("columns", [])) for item in saved_objects)
+            self.logger.info(
+                f"Completed metadata profiling for run_id={run_id}: "
+                f"objects={total_objects}, columns={total_columns}, "
+                f"table_profiles={len(saved_table_profiles)}, column_profiles={len(saved_column_profiles)}"
+            )
             self.repository.update_stage(
                 run_id=run_id,
                 stage_name="METADATA_PROFILING",
@@ -89,28 +99,10 @@ class MetadataDiscoveryProfilingAgent(BaseAgent):
                 "column_profiles": saved_column_profiles,
             }
 
-        # except Exception as error:
-        #     safe_error = f"Metadata discovery failed: {error.__class__.__name__}"
-        #     self.repository.update_stage(
-        #         run_id=run_id,
-        #         stage_name="METADATA_PROFILING",
-        #         stage_status="FAILED",
-        #         message="Metadata discovery and profiling failed",
-        #         error_code="METADATA_DISCOVERY_FAILED",
-        #         error_message=safe_error,
-        #     )
-        #     self.repository.update_run_status(
-        #         run_id=run_id,
-        #         status="FAILED",
-        #         current_stage="METADATA_PROFILING",
-        #         progress_percentage=10,
-        #         error_code="METADATA_DISCOVERY_FAILED",
-        #         error_message=safe_error,
-        #     )
-        #     raise
         except Exception as error:
             import logging
             logging.getLogger(__name__).exception("METADATA PROFILING DETAILED TRACEBACK:")
+            self.logger.error(f"Metadata discovery failed for run_id={run_id}: {error}")
 
             # Change {error.__class__.__name__} to str(error) so the full reason shows in DBeaver
             safe = f"Metadata discovery failed: {error}"

@@ -3,6 +3,8 @@
 from datetime import datetime
 from typing import Any
 
+from src.utils.agent_logger import get_agent_logger
+
 
 FRAMEWORK_META: dict[str, dict[str, str]] = {
     "hipaa": {
@@ -17,7 +19,7 @@ FRAMEWORK_META: dict[str, dict[str, str]] = {
         "name": "GDPR",
         "fullName": "General Data Protection Regulation",
         "region": "European Union",
-        "scopeNote": "columns classified as personal data (PII) or special category data (PHI / Sensitive) under Article 9",
+        "scopeNote": "columns classified as personal data (PII) or special categorydata (PHI / Sensitive) under Article 9",
     },
     "dpdp": {
         "key": "dpdp",
@@ -78,6 +80,9 @@ def _format_timestamps(raw_ts: Any) -> tuple[str | None, str | None]:
 
 
 class ReportGenerationAgent:
+    def __init__(self) -> None:
+        self.logger = get_agent_logger("report_agent")
+
     def _build_connection(self, state: dict[str, Any]) -> dict[str, Any]:
         run_info = _to_dict(state.get("run"))
         conn = _to_dict(state.get("connection") or state.get("datasource"))
@@ -379,7 +384,7 @@ class ReportGenerationAgent:
             )
 
         return result_objects
-    
+
     def _build_dependency_graph(
         self,
         objects: list[Any],
@@ -547,6 +552,9 @@ class ReportGenerationAgent:
 
     def build(self, state: dict[str, Any]) -> dict[str, Any]:
         run_info = _to_dict(state.get("run"))
+        run_id = str(
+            run_info.get("discovery_run_id") or state.get("discovery_run_id") or ""
+        )
         overview = _to_dict(state.get("overview"))
         objects = state.get("objects") or []
         classifications = state.get("classifications") or []
@@ -555,83 +563,91 @@ class ReportGenerationAgent:
         column_profiles = state.get("column_profiles") or []
         compliance_results = state.get("compliance_results")
 
-        scopes = [
-            str(s).upper()
-            for s in (
-                run_info.get("effective_scopes")
-                or run_info.get("requested_scopes")
-                or []
+        self.logger.info(
+            f"Building discovery report for run_id={run_id}: {len(table_profiles)} table profile(s), {len(objects)} object(s), {len(classifications)} classification(s)"
+        )
+
+        try:
+            scopes = [
+                str(s).upper()
+                for s in (
+                    run_info.get("effective_scopes")
+                    or run_info.get("requested_scopes")
+                    or []
+                )
+            ]
+            has_cls = "COLUMN_CLASSIFICATION" in scopes or bool(classifications)
+            has_dep = "DEPENDENCY_MAP" in scopes or bool(dependencies)
+            has_cmp = "REGULATORY_COMPLIANCE" in scopes or bool(compliance_results)
+
+            tables, cls_section = self._build_tables_and_classifications(
+                table_profiles=table_profiles,
+                column_profiles=column_profiles,
+                classifications=classifications,
             )
-        ]
-        has_cls = "COLUMN_CLASSIFICATION" in scopes or bool(classifications)
-        has_dep = "DEPENDENCY_MAP" in scopes or bool(dependencies)
-        has_cmp = "REGULATORY_COMPLIANCE" in scopes or bool(compliance_results)
+            non_table_objects = self._build_objects(
+                objects=objects, dependencies=dependencies
+            )
+            dependency_graph = self._build_dependency_graph(
+                objects=objects,
+                table_profiles=table_profiles,
+                dependencies=dependencies,
+            )
+            compliance_section = self._build_compliance(
+                compliance_results=compliance_results
+            )
 
-        tables, cls_section = self._build_tables_and_classifications(
-            table_profiles=table_profiles,
-            column_profiles=column_profiles,
-            classifications=classifications,
-        )
-        non_table_objects = self._build_objects(
-            objects=objects, dependencies=dependencies
-        )
-        dependency_graph = self._build_dependency_graph(
-            objects=objects,
-            table_profiles=table_profiles,
-            dependencies=dependencies,
-        )
-        compliance_section = self._build_compliance(
-            compliance_results=compliance_results
-        )
+            started_iso, started_label = _format_timestamps(run_info.get("started_at"))
+            generated_iso, generated_label = _format_timestamps(
+                run_info.get("completed_at")
+                or run_info.get("updated_at")
+                or run_info.get("started_at")
+            )
+            selected_objs = run_info.get("selected_objects") or []
+            db_size_bytes = overview.get("estimated_database_size_bytes")
+            if db_size_bytes is None:
+                db_size_bytes = sum(int(t.get("memoryBytes") or 0) for t in tables)
 
-        started_iso, started_label = _format_timestamps(run_info.get("started_at"))
-        generated_iso, generated_label = _format_timestamps(
-            run_info.get("completed_at")
-            or run_info.get("updated_at")
-            or run_info.get("started_at")
-        )
-        selected_objs = run_info.get("selected_objects") or []
-        db_size_bytes = overview.get("estimated_database_size_bytes")
-        if db_size_bytes is None:
-            db_size_bytes = sum(int(t.get("memoryBytes") or 0) for t in tables)
-
-        run_id = str(
-            run_info.get("discovery_run_id") or state.get("discovery_run_id") or ""
-        )
-
-        return {
-            "connection": self._build_connection(state),
-            "run": {
-                "id": run_id,
-                "startedAt": started_iso,
-                "startedAtLabel": started_label,
-                "options": {
-                    "classification": has_cls,
-                    "dependency": has_dep,
-                    "compliance": has_cmp,
-                },
-                "results": {
-                    "generatedAt": generated_label or generated_iso,
-                    "tables": tables,
-                    "objects": non_table_objects,
-                    "objectScope": {
-                        "selectedCount": (
-                            len(selected_objs) if selected_objs else len(objects)
-                        ),
-                        "totalCount": (
-                            len(objects) if objects else len(selected_objs)
-                        ),
-                    },
-                    "dbSizeBytes": db_size_bytes,
-                    "dateRange": None,
-                    "classification": cls_section,
-                    "dependency": dependency_graph,
-                    "compliance": compliance_section,
-                    "shownTabs": {
+            report = {
+                "connection": self._build_connection(state),
+                "run": {
+                    "id": run_id,
+                    "startedAt": started_iso,
+                    "startedAtLabel": started_label,
+                    "options": {
                         "classification": has_cls,
                         "dependency": has_dep,
                         "compliance": has_cmp,
                     },
+                    "results": {
+                        "generatedAt": generated_label or generated_iso,
+                        "tables": tables,
+                        "objects": non_table_objects,
+                        "objectScope": {
+                            "selectedCount": (
+                                len(selected_objs) if selected_objs else len(objects)
+                            ),
+                            "totalCount": (
+                                len(objects) if objects else len(selected_objs)
+                            ),
+                        },
+                        "dbSizeBytes": db_size_bytes,
+                        "dateRange": None,
+                        "classification": cls_section,
+                        "dependency": dependency_graph,
+                        "compliance": compliance_section,
+                        "shownTabs": {
+                            "classification": has_cls,
+                            "dependency": has_dep,
+                            "compliance": has_cmp,
+                        },
+                    },
                 },
-            },
-        }
+            }
+            self.logger.info(
+                f"Completed discovery report build for run_id={run_id}: {len(tables)} table(s), {len(non_table_objects)} non-table object(s)"
+            )
+            return report
+        except Exception as error:
+            self.logger.error(f"Report generation failed for run_id={run_id}: {error}")
+            raise
