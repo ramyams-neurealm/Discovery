@@ -914,7 +914,6 @@ class ComplianceRepository:
             # that remediation in this run: it never has to be resolved twice.
             prior_remediation = self._load_prior_remediation(connection, run_id_str)
             carried_count = 0
-            verified_columns: set[tuple[str, str]] = set()
 
             # Insert findings across all evaluated tables
             finding_stmt = text("""
@@ -975,14 +974,12 @@ class ComplianceRepository:
                 )
 
                 column_key = (str(table_name).strip().lower(), str(column_name).strip().lower())
-                carried, verified_by_scan = self._carry_forward_values(
+                carried, _ = self._carry_forward_values(
                     prior_remediation.get(column_key),
                     new_status=str(status),
                 )
                 if carried["remediation_status"] != "OPEN":
                     carried_count += 1
-                if verified_by_scan:
-                    verified_columns.add(column_key)
 
                 connection.execute(
                     finding_stmt,
@@ -1003,10 +1000,85 @@ class ComplianceRepository:
             if carried_count:
                 self._recalculate_assessment_score(connection, assessment_id)
 
-            # This scan proved some claimed fixes: confirm them in the older runs too.
-            self._promote_verified_in_other_runs(connection, run_id_str, verified_columns)
-
             return assessment_id
+
+    def apply_scan_verification(self, discovery_run_id: str | UUID) -> list[str]:
+        """Run once after ALL frameworks of a run are saved.
+
+        A column someone marked fixed (Pending verification / In progress) is
+        confirmed (VERIFIED) only if every framework in this run rates it Good.
+        It is then VERIFIED in this run and in the other runs of the same
+        database, and those runs are re-scored. Returns the verified columns."""
+        run_id_str = str(discovery_run_id)
+        with self.database.connect() as connection:
+            rows = connection.execute(
+                text("""
+                    SELECT
+                        f.finding_id,
+                        f.assessment_id,
+                        LOWER(f.table_name) AS table_key,
+                        LOWER(f.column_name) AS column_key,
+                        f.status,
+                        COALESCE(f.remediation_status, 'OPEN') AS remediation_status,
+                        COALESCE(f.activity_log, '[]'::jsonb) AS activity_log
+                    FROM demooc28.compliance_findings f
+                    JOIN demooc28.compliance_assessments a
+                      ON a.assessment_id = f.assessment_id
+                    WHERE CAST(a.discovery_run_id AS TEXT) = :run_id;
+                """),
+                {"run_id": run_id_str},
+            ).mappings().all()
+
+            by_column: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            for row in rows:
+                by_column.setdefault(
+                    (str(row["table_key"]), str(row["column_key"])), []
+                ).append(dict(row))
+
+            verified_columns: set[tuple[str, str]] = set()
+            for key, column_rows in by_column.items():
+                claimed = any(
+                    r["remediation_status"] in {"REMEDIATED_PENDING_VERIFICATION", "IN_PROGRESS"}
+                    for r in column_rows
+                )
+                all_good = all(str(r["status"]).strip().lower() == "good" for r in column_rows)
+                if claimed and all_good:
+                    verified_columns.add(key)
+
+            if not verified_columns:
+                return []
+
+            now_iso = datetime.now(timezone.utc).isoformat()
+            update_stmt = text("""
+                UPDATE demooc28.compliance_findings
+                SET remediation_status = 'VERIFIED',
+                    is_remediated = TRUE,
+                    activity_log = CAST(:activity_log AS JSONB)
+                WHERE finding_id = :finding_id;
+            """)
+            touched_assessments: set[int] = set()
+            for key in verified_columns:
+                for r in by_column[key]:
+                    log = r["activity_log"] or []
+                    if isinstance(log, str):
+                        log = json.loads(log)
+                    log = list(log)
+                    log.append({
+                        "action": "Verified by scan: no framework detects a risk any more",
+                        "status": "VERIFIED",
+                        "actor": "System",
+                        "timestamp": now_iso,
+                    })
+                    connection.execute(
+                        update_stmt,
+                        {"finding_id": r["finding_id"], "activity_log": json.dumps(log, default=str)},
+                    )
+                    touched_assessments.add(r["assessment_id"])
+            for assessment_id in touched_assessments:
+                self._recalculate_assessment_score(connection, assessment_id)
+
+            self._promote_verified_in_other_runs(connection, run_id_str, verified_columns)
+            return sorted(f"{t}.{c}" for t, c in verified_columns)
 
     # Lifecycle states that survive into a new discovery run.
     _CARRY_FORWARD_STATUSES = frozenset({
@@ -1139,16 +1211,18 @@ class ComplianceRepository:
         log = list(log)
         now_iso = datetime.now(timezone.utc).isoformat()
 
+        # Never verify here: this is one framework only. Whether the fix is confirmed
+        # (every framework rates the column Good) is decided once per run in
+        # apply_scan_verification(), after all frameworks are saved.
         verified_by_scan = False
-        if claimed_fixed and scan_says_safe:
-            # The fix is visible in the data: the scan confirms it.
-            new_lifecycle = "VERIFIED"
-            verified_by_scan = True
-            action = "Verified by scan: column is no longer detected as a risk"
-        elif prior_lifecycle in {"VERIFIED", "REMEDIATED_PENDING_VERIFICATION"}:
+        if prior_lifecycle in {"VERIFIED", "REMEDIATED_PENDING_VERIFICATION"}:
             # Marked fixed, but this scan still sees the risk: never show it as resolved.
             new_lifecycle = "REMEDIATED_PENDING_VERIFICATION"
-            action = "Marked fixed earlier, but this scan still detects the risk - pending verification"
+            action = (
+                "Carried forward - waiting for every framework in the scan to rate it safe"
+                if scan_says_safe
+                else "Marked fixed earlier, but this scan still detects the risk - pending verification"
+            )
         else:
             new_lifecycle = prior_lifecycle
             action = "Carried forward from earlier run"

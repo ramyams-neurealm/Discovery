@@ -3518,6 +3518,11 @@ class DiscoverySupervisor:
                     "findings": [vars(f) for f in all_findings],
                 })
 
+            # 3. A claimed fix is confirmed only when EVERY framework in this run
+            #    now rates the column Good (decided once, after all frameworks are saved).
+            if hasattr(self.compliance_repository, "apply_scan_verification"):
+                self.compliance_repository.apply_scan_verification(str(run_id))
+
             message = (
                 f"Evaluated {len(persisted_frameworks)} framework(s) "
                 f"across {len(columns_by_table)} table(s)"
