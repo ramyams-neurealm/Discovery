@@ -1894,9 +1894,11 @@ class DiscoveryRepository:
         }
         for row in classifications:
             counts[row["display_classification"]] = int(row["classification_count"])
-            estimated_size_bytes = int(
-                base.get("estimated_database_size_bytes") or 0
-            )
+        # Set outside the loop: runs without classification results (e.g. Lineage-only)
+        # previously failed here with a 500 because the variable was never assigned.
+        estimated_size_bytes = int(
+            base.get("estimated_database_size_bytes") or 0
+        )
         base["estimated_database_size_bytes"] = estimated_size_bytes
         base["estimated_database_size_mb"] = round(
             estimated_size_bytes / (1024 * 1024),

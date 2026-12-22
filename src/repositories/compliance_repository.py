@@ -910,6 +910,12 @@ class ComplianceRepository:
                 {"assessment_id": assessment_id},
             )
 
+            # A table.column remediated in any other run (any connection) keeps
+            # that remediation in this run: it never has to be resolved twice.
+            prior_remediation = self._load_prior_remediation(connection, run_id_str)
+            carried_count = 0
+            verified_columns: set[tuple[str, str]] = set()
+
             # Insert findings across all evaluated tables
             finding_stmt = text("""
                 INSERT INTO demooc28.compliance_findings (
@@ -920,7 +926,16 @@ class ComplianceRepository:
                     finding_text,
                     recommendation_text,
                     needs_human_review,
-                    is_remediated
+                    is_remediated,
+                    remediation_status,
+                    remediation_action,
+                    remediated_by,
+                    remediated_at,
+                    remediation_notes,
+                    assigned_to,
+                    due_date,
+                    approved_by,
+                    activity_log
                 ) VALUES (
                     :assessment_id,
                     :table_name,
@@ -929,7 +944,16 @@ class ComplianceRepository:
                     :finding_text,
                     :recommendation_text,
                     :needs_human_review,
-                    FALSE
+                    :is_remediated,
+                    :remediation_status,
+                    :remediation_action,
+                    :remediated_by,
+                    :remediated_at,
+                    :remediation_notes,
+                    :assigned_to,
+                    :due_date,
+                    :approved_by,
+                    CAST(:activity_log AS JSONB)
                 );
             """)
 
@@ -950,6 +974,16 @@ class ComplianceRepository:
                     finding.get("recommendation") if isinstance(finding, dict) else ""
                 )
 
+                column_key = (str(table_name).strip().lower(), str(column_name).strip().lower())
+                carried, verified_by_scan = self._carry_forward_values(
+                    prior_remediation.get(column_key),
+                    new_status=str(status),
+                )
+                if carried["remediation_status"] != "OPEN":
+                    carried_count += 1
+                if verified_by_scan:
+                    verified_columns.add(column_key)
+
                 connection.execute(
                     finding_stmt,
                     {
@@ -960,10 +994,302 @@ class ComplianceRepository:
                         "finding_text": str(finding_text),
                         "recommendation_text": str(recommendation),
                         "needs_human_review": str(status).upper() == "NEEDS REVIEW",
+                        **carried,
                     },
                 )
 
+            # Carried-over VERIFIED findings count as Good, exactly as they do after
+            # a manual remediation, so the stored score must be recalculated.
+            if carried_count:
+                self._recalculate_assessment_score(connection, assessment_id)
+
+            # This scan proved some claimed fixes: confirm them in the older runs too.
+            self._promote_verified_in_other_runs(connection, run_id_str, verified_columns)
+
             return assessment_id
+
+    # Lifecycle states that survive into a new discovery run.
+    _CARRY_FORWARD_STATUSES = frozenset({
+        "VERIFIED",
+        "ACCEPTED_RISK",
+        "IN_PROGRESS",
+        "REMEDIATED_PENDING_VERIFICATION",
+    })
+    # Statuses where someone says the fix was made; only a scan may confirm them.
+    _CLAIMED_FIXED_STATUSES = frozenset({
+        "VERIFIED",
+        "REMEDIATED_PENDING_VERIFICATION",
+        "IN_PROGRESS",
+    })
+
+    # Runs (of any connection) whose connection points to the same physical
+    # database as run :run_id - same host, port and database name. A table.column
+    # is only treated as "the same column" inside that database.
+    _SAME_DATABASE_RUNS_CTE = """
+        current_db AS (
+            SELECT
+                LOWER(TRIM(c.host)) AS host,
+                c.port,
+                LOWER(TRIM(c.database_name)) AS database_name
+            FROM demooc28.discovery_runs r
+            JOIN demooc28.datasource_connections c
+              ON c.connection_id = r.connection_id
+            WHERE CAST(r.discovery_run_id AS TEXT) = :run_id
+        ),
+        same_db_runs AS (
+            SELECT CAST(r.discovery_run_id AS TEXT) AS run_id
+            FROM demooc28.discovery_runs r
+            JOIN demooc28.datasource_connections c
+              ON c.connection_id = r.connection_id
+            JOIN current_db cur
+              ON LOWER(TRIM(c.host)) = cur.host
+             AND c.port = cur.port
+             AND LOWER(TRIM(c.database_name)) = cur.database_name
+        )
+    """
+
+    def _load_prior_remediation(
+        self,
+        connection: Any,
+        run_id_str: str,
+    ) -> dict[tuple[str, str], dict[str, Any]]:
+        """Return the most recent remediation decision per (table, column) made in
+        any other run, of any connection, that points to the same physical database
+        (same host, port and database name), keyed by lower-cased names."""
+        prior_stmt = text(f"""
+            WITH {self._SAME_DATABASE_RUNS_CTE}
+            SELECT DISTINCT ON (LOWER(f.table_name), LOWER(f.column_name))
+                LOWER(f.table_name) AS table_key,
+                LOWER(f.column_name) AS column_key,
+                f.status,
+                COALESCE(f.remediation_status, 'OPEN') AS remediation_status,
+                f.remediation_action,
+                f.remediated_by,
+                f.remediated_at,
+                f.remediation_notes,
+                f.assigned_to,
+                f.due_date,
+                f.approved_by,
+                COALESCE(f.activity_log, '[]'::jsonb) AS activity_log,
+                CAST(a.discovery_run_id AS TEXT) AS source_run_id
+            FROM demooc28.compliance_findings f
+            JOIN demooc28.compliance_assessments a
+              ON a.assessment_id = f.assessment_id
+            JOIN same_db_runs s
+              ON s.run_id = CAST(a.discovery_run_id AS TEXT)
+            WHERE CAST(a.discovery_run_id AS TEXT) <> :run_id
+              AND COALESCE(f.remediation_status, 'OPEN') <> 'OPEN'
+            ORDER BY
+                LOWER(f.table_name),
+                LOWER(f.column_name),
+                f.remediated_at DESC NULLS LAST,
+                f.finding_id DESC;
+        """)
+        rows = connection.execute(
+            prior_stmt,
+            {"run_id": run_id_str},
+        ).mappings().all()
+        return {(str(r["table_key"]), str(r["column_key"])): dict(r) for r in rows}
+
+    def _carry_forward_values(
+        self,
+        prior: dict[str, Any] | None,
+        *,
+        new_status: str,
+    ) -> tuple[dict[str, Any], bool]:
+        """Remediation columns for a new finding, and whether this scan verified a
+        claimed fix.
+
+        - Marked fixed (Resolved / Pending verification / In progress) and the scan
+          now rates the column Good  -> VERIFIED (the scan confirms the fix).
+        - Marked fixed but the scan still detects the risk -> Pending verification
+          (In progress stays In progress).
+        - Accepted risk -> carried as is.
+        - Nothing earlier -> OPEN.
+        """
+        open_values: dict[str, Any] = {
+            "is_remediated": False,
+            "remediation_status": "OPEN",
+            "remediation_action": None,
+            "remediated_by": None,
+            "remediated_at": None,
+            "remediation_notes": None,
+            "assigned_to": None,
+            "due_date": None,
+            "approved_by": None,
+            "activity_log": "[]",
+        }
+        if not prior:
+            return open_values, False
+
+        prior_lifecycle = str(prior.get("remediation_status") or "OPEN").strip().upper()
+        if prior_lifecycle not in self._CARRY_FORWARD_STATUSES:
+            return open_values, False
+
+        scan_says_safe = new_status.strip().lower() == "good"
+        claimed_fixed = prior_lifecycle in self._CLAIMED_FIXED_STATUSES
+
+        # Accepted risk is a business decision; a "Good" scan leaves nothing to track.
+        if scan_says_safe and not claimed_fixed:
+            return open_values, False
+
+        log = prior.get("activity_log") or []
+        if isinstance(log, str):
+            log = json.loads(log)
+        log = list(log)
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        verified_by_scan = False
+        if claimed_fixed and scan_says_safe:
+            # The fix is visible in the data: the scan confirms it.
+            new_lifecycle = "VERIFIED"
+            verified_by_scan = True
+            action = "Verified by scan: column is no longer detected as a risk"
+        elif prior_lifecycle in {"VERIFIED", "REMEDIATED_PENDING_VERIFICATION"}:
+            # Marked fixed, but this scan still sees the risk: never show it as resolved.
+            new_lifecycle = "REMEDIATED_PENDING_VERIFICATION"
+            action = "Marked fixed earlier, but this scan still detects the risk - pending verification"
+        else:
+            new_lifecycle = prior_lifecycle
+            action = "Carried forward from earlier run"
+
+        log.append({
+            "action": action,
+            "status": new_lifecycle,
+            "actor": "System",
+            "source_run_id": prior.get("source_run_id"),
+            "timestamp": now_iso,
+        })
+        return {
+            "is_remediated": new_lifecycle == "VERIFIED",
+            "remediation_status": new_lifecycle,
+            "remediation_action": prior.get("remediation_action"),
+            "remediated_by": prior.get("remediated_by"),
+            "remediated_at": prior.get("remediated_at"),
+            "remediation_notes": prior.get("remediation_notes"),
+            "assigned_to": prior.get("assigned_to"),
+            "due_date": prior.get("due_date"),
+            "approved_by": prior.get("approved_by"),
+            "activity_log": json.dumps(log, default=str),
+        }, verified_by_scan
+
+    def _promote_verified_in_other_runs(
+        self,
+        connection: Any,
+        run_id_str: str,
+        column_keys: set[tuple[str, str]],
+    ) -> None:
+        """A new scan confirmed these columns are fixed: mark their pending /
+        in-progress findings in the other runs of the same database as VERIFIED
+        and re-score those runs."""
+        if not column_keys:
+            return
+        select_stmt = text(f"""
+            WITH {self._SAME_DATABASE_RUNS_CTE}
+            SELECT f.finding_id, f.assessment_id,
+                   COALESCE(f.activity_log, '[]'::jsonb) AS activity_log
+            FROM demooc28.compliance_findings f
+            JOIN demooc28.compliance_assessments a
+              ON a.assessment_id = f.assessment_id
+            JOIN same_db_runs s
+              ON s.run_id = CAST(a.discovery_run_id AS TEXT)
+            WHERE CAST(a.discovery_run_id AS TEXT) <> :run_id
+              AND LOWER(f.table_name) = :table_key
+              AND LOWER(f.column_name) = :column_key
+              AND COALESCE(f.remediation_status, 'OPEN')
+                  IN ('REMEDIATED_PENDING_VERIFICATION', 'IN_PROGRESS');
+        """)
+        update_stmt = text("""
+            UPDATE demooc28.compliance_findings
+            SET remediation_status = 'VERIFIED',
+                is_remediated = TRUE,
+                activity_log = CAST(:activity_log AS JSONB)
+            WHERE finding_id = :finding_id;
+        """)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        touched_assessments: set[int] = set()
+        for table_key, column_key in column_keys:
+            rows = connection.execute(
+                select_stmt,
+                {"run_id": run_id_str, "table_key": table_key, "column_key": column_key},
+            ).mappings().all()
+            for row in rows:
+                log = row["activity_log"] or []
+                if isinstance(log, str):
+                    log = json.loads(log)
+                log = list(log)
+                log.append({
+                    "action": "Verified by scan in a later run",
+                    "status": "VERIFIED",
+                    "actor": "System",
+                    "verified_in_run_id": run_id_str,
+                    "timestamp": now_iso,
+                })
+                connection.execute(
+                    update_stmt,
+                    {"finding_id": row["finding_id"], "activity_log": json.dumps(log, default=str)},
+                )
+                touched_assessments.add(row["assessment_id"])
+        for assessment_id in touched_assessments:
+            self._recalculate_assessment_score(connection, assessment_id)
+
+    def _recalculate_assessment_score(self, connection: Any, assessment_id: int) -> None:
+        """Re-score one assessment counting VERIFIED findings as Good (same rule
+        as remediate_finding_across_frameworks)."""
+        from types import SimpleNamespace
+        from src.services.compliance_service import calculate_metrics
+
+        rows = connection.execute(
+            text("""
+                SELECT status, is_remediated, remediation_status
+                FROM demooc28.compliance_findings
+                WHERE assessment_id = :assessment_id;
+            """),
+            {"assessment_id": assessment_id},
+        ).mappings().all()
+
+        metrics = calculate_metrics([
+            SimpleNamespace(
+                status=(
+                    "Good"
+                    if (
+                        row.get("remediation_status") == "VERIFIED"
+                        or (row.get("remediation_status") is None and row["is_remediated"])
+                    )
+                    else row["status"]
+                )
+            )
+            for row in rows
+        ])
+
+        connection.execute(
+            text("""
+                UPDATE demooc28.compliance_assessments
+                SET
+                    compliance_score = :score,
+                    risk_band = :risk_band,
+                    assessment_status = :assessment_status,
+                    good_count = :good_count,
+                    in_scope_count = :in_scope_count,
+                    critical_count = :critical_count,
+                    serious_count = :serious_count,
+                    needs_review_count = :needs_review_count
+                WHERE assessment_id = :assessment_id;
+            """),
+            {
+                "assessment_id": assessment_id,
+                "score": int(round(metrics.score)) if metrics.score is not None else None,
+                "risk_band": str(getattr(metrics.risk_band, "value", metrics.risk_band)),
+                "assessment_status": str(
+                    getattr(metrics.assessment_status, "value", metrics.assessment_status)
+                ),
+                "good_count": metrics.good_count,
+                "in_scope_count": metrics.total_in_scope,
+                "critical_count": metrics.critical_count,
+                "serious_count": metrics.serious_count,
+                "needs_review_count": metrics.needs_review_count,
+            },
+        )
 
     def get_compliance_results(
         self,
@@ -1572,11 +1898,16 @@ class ComplianceRepository:
         )
         standards = self.get_remediation_standards()
 
-        find_targets_stmt = text("""
+        # The same table.column of the same database (same host, port and database
+        # name) is remediated in every run of every connection pointing to it, so it
+        # never has to be resolved again in another run.
+        find_targets_stmt = text(f"""
+            WITH {self._SAME_DATABASE_RUNS_CTE}
             SELECT
                 f.finding_id,
                 f.assessment_id,
                 a.framework_code,
+                CAST(a.discovery_run_id AS TEXT) AS target_run_id,
                 f.status AS original_status,
                 f.assigned_to,
                 f.due_date,
@@ -1585,10 +1916,13 @@ class ComplianceRepository:
             FROM demooc28.compliance_findings f
             JOIN demooc28.compliance_assessments a
               ON a.assessment_id = f.assessment_id
-            WHERE a.discovery_run_id = CAST(:run_id AS UUID)
-              AND LOWER(f.table_name) = LOWER(:table_name)
+            JOIN same_db_runs s
+              ON s.run_id = CAST(a.discovery_run_id AS TEXT)
+            WHERE LOWER(f.table_name) = LOWER(:table_name)
               AND LOWER(f.column_name) = LOWER(:column_name)
-            ORDER BY a.framework_code;
+            ORDER BY
+                CASE WHEN CAST(a.discovery_run_id AS TEXT) = :run_id THEN 0 ELSE 1 END,
+                a.framework_code;
         """)
 
         cls_stmt = text("""
@@ -1653,6 +1987,10 @@ class ComplianceRepository:
                 },
             ).mappings().all()
 
+            # Keep the original behaviour when the column is not in the run being viewed.
+            if not any(t["target_run_id"] == run_id_str for t in targets):
+                targets = []
+
             if not targets:
                 return {
                     "discovery_run_id": run_id_str,
@@ -1678,7 +2016,12 @@ class ComplianceRepository:
                 or "Apply column-level encryption and role-based access control"
             )
 
-            severities = {str(t["original_status"]).strip().lower() for t in targets}
+            # Sign-off rules are judged on the run the user is acting in.
+            severities = {
+                str(t["original_status"]).strip().lower()
+                for t in targets
+                if t["target_run_id"] == run_id_str
+            }
             has_critical = "critical" in severities
             has_serious = "serious" in severities
 
@@ -1705,15 +2048,13 @@ class ComplianceRepository:
                 clean_action = (remediation_action or "Started remediation").strip()
                 activity_label = "Started remediation"
             elif clean_action_type == "MARK_RESOLVED":
-                clean_lifecycle = "VERIFIED"
+                # A person says it is fixed; only a later scan can confirm it (VERIFIED).
+                clean_lifecycle = "REMEDIATED_PENDING_VERIFICATION"
                 clean_action = (remediation_action or "Marked as resolved").strip()
-                activity_label = "Marked resolved"
+                activity_label = "Marked resolved (pending verification by next scan)"
             elif clean_action_type == "APPLY_RECOMMENDED_FIX":
-                clean_lifecycle = (
-                    str(getattr(remediation_status, "value", remediation_status)).strip().upper()
-                    if remediation_status
-                    else "VERIFIED"
-                )
+                # Same rule as MARK_RESOLVED: confirmed only when a later scan sees the fix.
+                clean_lifecycle = "REMEDIATED_PENDING_VERIFICATION"
                 clean_action = (
                     remediation_action.strip()
                     if remediation_action and remediation_action.strip()
@@ -1736,11 +2077,14 @@ class ComplianceRepository:
             is_verified = clean_lifecycle == "VERIFIED"
             now_iso = datetime.now(timezone.utc).isoformat()
             frameworks_updated: list[dict[str, Any]] = []
+            other_runs_updated: set[str] = set()
+            other_findings_updated = 0
 
             for target in targets:
                 finding_id = target["finding_id"]
                 assessment_id = target["assessment_id"]
                 fw_code = target["framework_code"]
+                is_current_run = target["target_run_id"] == run_id_str
 
                 effective_assigned_to = clean_assigned_to or target.get("assigned_to")
                 existing_due = target.get("due_date")
@@ -1755,7 +2099,7 @@ class ComplianceRepository:
                 if isinstance(existing_log, str):
                     existing_log = json.loads(existing_log)
                 updated_log = list(existing_log)
-                updated_log.append({
+                log_entry = {
                     "action": activity_label,
                     "status": clean_lifecycle,
                     "actor": remediated_by or effective_assigned_to or "User",
@@ -1764,7 +2108,10 @@ class ComplianceRepository:
                     "approved_by": effective_approved_by,
                     "note": clean_notes,
                     "timestamp": now_iso,
-                })
+                }
+                if not is_current_run:
+                    log_entry["applied_from_run_id"] = run_id_str
+                updated_log.append(log_entry)
 
                 remediated_at_val = connection.execute(
                     update_finding_stmt,
@@ -1819,6 +2166,11 @@ class ComplianceRepository:
                     },
                 )
 
+                if not is_current_run:
+                    other_runs_updated.add(target["target_run_id"])
+                    other_findings_updated += 1
+                    continue
+
                 frameworks_updated.append({
                     "framework_code": fw_code,
                     "finding_id": finding_id,
@@ -1840,4 +2192,6 @@ class ComplianceRepository:
                 "column_name": clean_col,
                 "remediated_findings_count": len(frameworks_updated),
                 "frameworks_updated": frameworks_updated,
+                "other_runs_updated_count": len(other_runs_updated),
+                "other_findings_updated_count": other_findings_updated,
             }
