@@ -913,6 +913,7 @@ class ComplianceRepository:
             # A table.column remediated in any other run (any connection) keeps
             # that remediation in this run: it never has to be resolved twice.
             prior_remediation = self._load_prior_remediation(connection, run_id_str)
+            table_schemas = self._current_table_schemas(connection, run_id_str)
             carried_count = 0
 
             # Insert findings across all evaluated tables
@@ -973,9 +974,17 @@ class ComplianceRepository:
                     finding.get("recommendation") if isinstance(finding, dict) else ""
                 )
 
-                column_key = (str(table_name).strip().lower(), str(column_name).strip().lower())
+                table_key = str(table_name).strip().lower()
+                schema_key = table_schemas.get(table_key)
+                prior = (
+                    prior_remediation.get(
+                        (str(schema_key), table_key, str(column_name).strip().lower())
+                    )
+                    if schema_key
+                    else None  # unknown / ambiguous schema: never borrow another run's status
+                )
                 carried, _ = self._carry_forward_values(
-                    prior_remediation.get(column_key),
+                    prior,
                     new_status=str(status),
                 )
                 if carried["remediation_status"] != "OPEN":
@@ -1077,7 +1086,15 @@ class ComplianceRepository:
             for assessment_id in touched_assessments:
                 self._recalculate_assessment_score(connection, assessment_id)
 
-            self._promote_verified_in_other_runs(connection, run_id_str, verified_columns)
+            # Confirm in older runs only for the same schema.table.column; a table
+            # whose schema is unknown/ambiguous in this run is verified here only.
+            table_schemas = self._current_table_schemas(connection, run_id_str)
+            schema_keys = {
+                (str(table_schemas[t]), t, c)
+                for t, c in verified_columns
+                if table_schemas.get(t)
+            }
+            self._promote_verified_in_other_runs(connection, run_id_str, schema_keys)
             return sorted(f"{t}.{c}" for t, c in verified_columns)
 
     # Lifecycle states that survive into a new discovery run.
@@ -1095,8 +1112,11 @@ class ComplianceRepository:
     })
 
     # Runs (of any connection) whose connection points to the same physical
-    # database as run :run_id - same host, port and database name. A table.column
-    # is only treated as "the same column" inside that database.
+    # database as run :run_id - same host, port and database name - plus, for each
+    # of those runs, the real schema each table was found in (run_table_schema).
+    # A column is "the same column" only for the same database + schema + table +
+    # column. schema_key is NULL when one run found the table name in more than one
+    # schema; such findings are never shared with other runs.
     _SAME_DATABASE_RUNS_CTE = """
         current_db AS (
             SELECT
@@ -1117,20 +1137,59 @@ class ComplianceRepository:
               ON LOWER(TRIM(c.host)) = cur.host
              AND c.port = cur.port
              AND LOWER(TRIM(c.database_name)) = cur.database_name
+        ),
+        run_table_schema AS (
+            SELECT
+                CAST(o.discovery_run_id AS TEXT) AS run_id,
+                LOWER(o.object_name) AS table_key,
+                CASE
+                    WHEN COUNT(DISTINCT LOWER(o.schema_name)) = 1
+                    THEN MIN(LOWER(o.schema_name))
+                END AS schema_key
+            FROM demooc28.discovered_objects o
+            JOIN same_db_runs s
+              ON s.run_id = CAST(o.discovery_run_id AS TEXT)
+            WHERE o.object_type IN ('TABLE', 'VIEW', 'MATERIALIZED_VIEW')
+            GROUP BY CAST(o.discovery_run_id AS TEXT), LOWER(o.object_name)
         )
     """
+
+    def _current_table_schemas(
+        self,
+        connection: Any,
+        run_id_str: str,
+    ) -> dict[str, str | None]:
+        """Real schema of each table found by this run: {table: schema}, or
+        {table: None} when the same table name was found in several schemas."""
+        rows = connection.execute(
+            text("""
+                SELECT
+                    LOWER(o.object_name) AS table_key,
+                    CASE
+                        WHEN COUNT(DISTINCT LOWER(o.schema_name)) = 1
+                        THEN MIN(LOWER(o.schema_name))
+                    END AS schema_key
+                FROM demooc28.discovered_objects o
+                WHERE CAST(o.discovery_run_id AS TEXT) = :run_id
+                  AND o.object_type IN ('TABLE', 'VIEW', 'MATERIALIZED_VIEW')
+                GROUP BY LOWER(o.object_name);
+            """),
+            {"run_id": run_id_str},
+        ).mappings().all()
+        return {str(r["table_key"]): r["schema_key"] for r in rows}
 
     def _load_prior_remediation(
         self,
         connection: Any,
         run_id_str: str,
-    ) -> dict[tuple[str, str], dict[str, Any]]:
-        """Return the most recent remediation decision per (table, column) made in
-        any other run, of any connection, that points to the same physical database
-        (same host, port and database name), keyed by lower-cased names."""
+    ) -> dict[tuple[str, str, str], dict[str, Any]]:
+        """Return the most recent remediation decision per (schema, table, column)
+        made in any other run, of any connection, that points to the same physical
+        database (same host, port and database name), keyed by lower-cased names."""
         prior_stmt = text(f"""
             WITH {self._SAME_DATABASE_RUNS_CTE}
-            SELECT DISTINCT ON (LOWER(f.table_name), LOWER(f.column_name))
+            SELECT DISTINCT ON (ts.schema_key, LOWER(f.table_name), LOWER(f.column_name))
+                ts.schema_key AS schema_key,
                 LOWER(f.table_name) AS table_key,
                 LOWER(f.column_name) AS column_key,
                 f.status,
@@ -1147,11 +1206,14 @@ class ComplianceRepository:
             FROM demooc28.compliance_findings f
             JOIN demooc28.compliance_assessments a
               ON a.assessment_id = f.assessment_id
-            JOIN same_db_runs s
-              ON s.run_id = CAST(a.discovery_run_id AS TEXT)
+            JOIN run_table_schema ts
+              ON ts.run_id = CAST(a.discovery_run_id AS TEXT)
+             AND ts.table_key = LOWER(f.table_name)
             WHERE CAST(a.discovery_run_id AS TEXT) <> :run_id
+              AND ts.schema_key IS NOT NULL
               AND COALESCE(f.remediation_status, 'OPEN') <> 'OPEN'
             ORDER BY
+                ts.schema_key,
                 LOWER(f.table_name),
                 LOWER(f.column_name),
                 f.remediated_at DESC NULLS LAST,
@@ -1161,7 +1223,10 @@ class ComplianceRepository:
             prior_stmt,
             {"run_id": run_id_str},
         ).mappings().all()
-        return {(str(r["table_key"]), str(r["column_key"])): dict(r) for r in rows}
+        return {
+            (str(r["schema_key"]), str(r["table_key"]), str(r["column_key"])): dict(r)
+            for r in rows
+        }
 
     def _carry_forward_values(
         self,
@@ -1251,11 +1316,11 @@ class ComplianceRepository:
         self,
         connection: Any,
         run_id_str: str,
-        column_keys: set[tuple[str, str]],
+        column_keys: set[tuple[str, str, str]],
     ) -> None:
-        """A new scan confirmed these columns are fixed: mark their pending /
-        in-progress findings in the other runs of the same database as VERIFIED
-        and re-score those runs."""
+        """A new scan confirmed these (schema, table, column)s are fixed: mark their
+        pending / in-progress findings in the other runs of the same database and
+        schema as VERIFIED and re-score those runs."""
         if not column_keys:
             return
         select_stmt = text(f"""
@@ -1267,7 +1332,11 @@ class ComplianceRepository:
               ON a.assessment_id = f.assessment_id
             JOIN same_db_runs s
               ON s.run_id = CAST(a.discovery_run_id AS TEXT)
+            JOIN run_table_schema ts
+              ON ts.run_id = CAST(a.discovery_run_id AS TEXT)
+             AND ts.table_key = LOWER(f.table_name)
             WHERE CAST(a.discovery_run_id AS TEXT) <> :run_id
+              AND ts.schema_key = :schema_key
               AND LOWER(f.table_name) = :table_key
               AND LOWER(f.column_name) = :column_key
               AND COALESCE(f.remediation_status, 'OPEN')
@@ -1282,10 +1351,15 @@ class ComplianceRepository:
         """)
         now_iso = datetime.now(timezone.utc).isoformat()
         touched_assessments: set[int] = set()
-        for table_key, column_key in column_keys:
+        for schema_key, table_key, column_key in column_keys:
             rows = connection.execute(
                 select_stmt,
-                {"run_id": run_id_str, "table_key": table_key, "column_key": column_key},
+                {
+                    "run_id": run_id_str,
+                    "schema_key": schema_key,
+                    "table_key": table_key,
+                    "column_key": column_key,
+                },
             ).mappings().all()
             for row in rows:
                 log = row["activity_log"] or []
@@ -1982,9 +2056,10 @@ class ComplianceRepository:
         )
         standards = self.get_remediation_standards()
 
-        # The same table.column of the same database (same host, port and database
-        # name) is remediated in every run of every connection pointing to it, so it
-        # never has to be resolved again in another run.
+        # The same schema.table.column of the same database (same host, port and
+        # database name) is remediated in every run of every connection pointing to
+        # it, so it never has to be resolved again in another run. If this run's
+        # schema for the table is unknown/ambiguous, only this run is updated.
         find_targets_stmt = text(f"""
             WITH {self._SAME_DATABASE_RUNS_CTE}
             SELECT
@@ -2002,8 +2077,18 @@ class ComplianceRepository:
               ON a.assessment_id = f.assessment_id
             JOIN same_db_runs s
               ON s.run_id = CAST(a.discovery_run_id AS TEXT)
+            LEFT JOIN run_table_schema ts
+              ON ts.run_id = CAST(a.discovery_run_id AS TEXT)
+             AND ts.table_key = LOWER(f.table_name)
             WHERE LOWER(f.table_name) = LOWER(:table_name)
               AND LOWER(f.column_name) = LOWER(:column_name)
+              AND (
+                    CAST(a.discovery_run_id AS TEXT) = :run_id
+                    OR (
+                        CAST(:schema_key AS TEXT) IS NOT NULL
+                        AND ts.schema_key = CAST(:schema_key AS TEXT)
+                    )
+                  )
             ORDER BY
                 CASE WHEN CAST(a.discovery_run_id AS TEXT) = :run_id THEN 0 ELSE 1 END,
                 a.framework_code;
@@ -2062,12 +2147,16 @@ class ComplianceRepository:
         """)
 
         with self.database.engine.begin() as connection:
+            current_schema = self._current_table_schemas(connection, run_id_str).get(
+                clean_table.lower()
+            )
             targets = connection.execute(
                 find_targets_stmt,
                 {
                     "run_id": run_id_str,
                     "table_name": clean_table,
                     "column_name": clean_col,
+                    "schema_key": current_schema,
                 },
             ).mappings().all()
 
