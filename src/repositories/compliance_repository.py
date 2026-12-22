@@ -1736,6 +1736,7 @@ class ComplianceRepository:
         open_count = 0
         in_progress_count = 0
         resolved_count = 0
+        pending_verification_count = 0
         risk_accepted_count = 0
         overdue_count = 0
 
@@ -1765,9 +1766,13 @@ class ComplianceRepository:
                 due_dt = base_date + timedelta(days=sla_days)
 
             lifecycle = entry["remediation_status"]
-            if lifecycle in {"VERIFIED", "REMEDIATED_PENDING_VERIFICATION"}:
+            if lifecycle == "VERIFIED":
                 display_status = "Resolved"
                 resolved_count += 1
+            elif lifecycle == "REMEDIATED_PENDING_VERIFICATION":
+                # Marked fixed by a person, not yet confirmed by a scan: never "Resolved".
+                display_status = "Pending verification"
+                pending_verification_count += 1
             elif lifecycle == "ACCEPTED_RISK":
                 display_status = "Risk accepted"
                 risk_accepted_count += 1
@@ -1827,11 +1832,15 @@ class ComplianceRepository:
         filtered_items = all_items
         if status_filter and status_filter.strip().upper() not in {"", "ALL"}:
             norm_filter = status_filter.strip().upper().replace(" ", "_")
-            if norm_filter == "RESOLVED":
+            if norm_filter in {"RESOLVED", "VERIFIED"}:
+                filtered_items = [
+                    i for i in filtered_items if i["remediation_status"] == "VERIFIED"
+                ]
+            elif norm_filter in {"PENDING_VERIFICATION", "REMEDIATED_PENDING_VERIFICATION"}:
                 filtered_items = [
                     i
                     for i in filtered_items
-                    if i["remediation_status"] in {"VERIFIED", "REMEDIATED_PENDING_VERIFICATION"}
+                    if i["remediation_status"] == "REMEDIATED_PENDING_VERIFICATION"
                 ]
             elif norm_filter in {"RISK_ACCEPTED", "ACCEPTED_RISK"}:
                 filtered_items = [
@@ -1862,6 +1871,7 @@ class ComplianceRepository:
                 "open_count": open_count,
                 "in_progress_count": in_progress_count,
                 "resolved_count": resolved_count,
+                "pending_verification_count": pending_verification_count,
                 "risk_accepted_count": risk_accepted_count,
                 "overdue_count": overdue_count,
             },
