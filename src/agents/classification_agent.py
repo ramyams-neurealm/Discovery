@@ -544,6 +544,12 @@ import json
 from typing import Any
 
 from langchain_core.prompts import ChatPromptTemplate
+from src.agents.ai_output_guard import (
+    arun_batch_with_retries,
+    max_attempts_from,
+    normalize_name,
+    run_batch_with_retries,
+)
 from src.agents.base import BaseAgent
 from src.models.enums import DisplayClassification
 from src.models.llm_client import build_llm
@@ -651,7 +657,7 @@ class DataClassificationAgent(BaseAgent):
 
         for col in columns:
             col_name = col["column_name"]
-            classified_item = classified_map.get(col_name.strip().lower())
+            classified_item = classified_map.get(normalize_name(col_name))
 
             if classified_item:
                 display_cls = classified_item.display_classification
@@ -668,7 +674,10 @@ class DataClassificationAgent(BaseAgent):
                 subtype = None
                 conf = 0.50
                 review = True
-                reason_text = "Defaulted to PUBLIC for manual review because column was omitted from model output."
+                reason_text = (
+                    "AI returned no classification for this column after retries; "
+                    "defaulted to PUBLIC and flagged for manual review."
+                )
 
             raw_result = ClassificationResult(
                 object_id=object_id,
@@ -691,6 +700,28 @@ class DataClassificationAgent(BaseAgent):
             results.append(normalized)
 
         return results
+
+    def _check_chunk_outcome(self, schema_name: str, table_name: str, outcome: Any) -> None:
+        """Log retries/ignored answers; fail loudly only if the AI never answered at all."""
+        for err in outcome.errors:
+            self.logger.warn(f"Classification of {schema_name}.{table_name}: {err}")
+        if outcome.ignored_names:
+            self.logger.warn(
+                f"Classification of {schema_name}.{table_name}: ignored answers for unknown "
+                f"column(s) {outcome.ignored_names}"
+            )
+        if not outcome.answers and outcome.errors:
+            message = (
+                f"Table classification failed for {schema_name}.{table_name} after "
+                f"{outcome.attempts} attempt(s): {outcome.errors[-1]}"
+            )
+            self.logger.error(message)
+            raise RuntimeError(message)
+        if outcome.unanswered:
+            self.logger.error(
+                f"Classification of {schema_name}.{table_name}: {len(outcome.unanswered)} column(s) "
+                f"unanswered after {outcome.attempts} attempt(s); flagged for manual review"
+            )
 
     def classify_table(
         self,
@@ -716,7 +747,8 @@ class DataClassificationAgent(BaseAgent):
                 "Table: {table_name}\n"
                 "Table DDL:\n{table_ddl}\n\n"
                 "Table Relationships (Foreign Keys):\n{dependencies_json}\n\n"
-                "Columns & Profiling Evidence:\n{columns_json}",
+                "Columns & Profiling Evidence:\n{columns_json}\n"
+                "{feedback}",
             ),
         ])
         chain = prompt | structured_llm
@@ -734,23 +766,29 @@ class DataClassificationAgent(BaseAgent):
         )
 
         classified_map: dict[str, ColumnClassificationItem] = {}
+        max_attempts = max_attempts_from(self.settings)
 
-        try:
-            for chunk in chunks:
-                columns_payload = self._build_chunk_payload(chunk)
-                batch_response: TableClassificationBatchResult = chain.invoke({
-                    "schema_name": schema_name,
-                    "table_name": table_name,
-                    "table_ddl": ctx_fields["table_ddl"],
-                    "dependencies_json": ctx_fields["dependencies_json"],
-                    "columns_json": json.dumps(columns_payload),
-                })
+        def _invoke(pending: list[dict[str, Any]], feedback: str) -> list[ColumnClassificationItem]:
+            batch_response: TableClassificationBatchResult = chain.invoke({
+                "schema_name": schema_name,
+                "table_name": table_name,
+                "table_ddl": ctx_fields["table_ddl"],
+                "dependencies_json": ctx_fields["dependencies_json"],
+                "columns_json": json.dumps(self._build_chunk_payload(pending)),
+                "feedback": feedback,
+            })
+            return list(batch_response.classifications)
 
-                for item in batch_response.classifications:
-                    classified_map[item.column_name.strip().lower()] = item
-        except Exception as error:
-            self.logger.error(f"Table classification failed for {schema_name}.{table_name}: {error}")
-            raise
+        for chunk in chunks:
+            outcome = run_batch_with_retries(
+                chunk,
+                _invoke,
+                item_name=lambda c: c["column_name"],
+                answer_name=lambda item: item.column_name,
+                max_attempts=max_attempts,
+            )
+            self._check_chunk_outcome(schema_name, table_name, outcome)
+            classified_map.update(outcome.answers)
 
         results = self._finalize_table_results(
             schema_name=schema_name,
@@ -789,7 +827,8 @@ class DataClassificationAgent(BaseAgent):
                 "Table: {table_name}\n"
                 "Table DDL:\n{table_ddl}\n\n"
                 "Table Relationships (Foreign Keys):\n{dependencies_json}\n\n"
-                "Columns & Profiling Evidence:\n{columns_json}",
+                "Columns & Profiling Evidence:\n{columns_json}\n"
+                "{feedback}",
             ),
         ])
         chain = prompt | structured_llm
@@ -806,29 +845,40 @@ class DataClassificationAgent(BaseAgent):
             f"Classifying table async {schema_name}.{table_name} with {len(columns)} columns across {len(chunks)} chunk(s)"
         )
 
-        async def _classify_chunk(chunk: list[dict[str, Any]]) -> TableClassificationBatchResult:
+        max_attempts = max_attempts_from(self.settings)
+
+        async def _invoke(pending: list[dict[str, Any]], feedback: str) -> list[ColumnClassificationItem]:
             payload = {
                 "schema_name": schema_name,
                 "table_name": table_name,
                 "table_ddl": ctx_fields["table_ddl"],
                 "dependencies_json": ctx_fields["dependencies_json"],
-                "columns_json": json.dumps(self._build_chunk_payload(chunk)),
+                "columns_json": json.dumps(self._build_chunk_payload(pending)),
+                "feedback": feedback,
             }
             if semaphore is not None:
                 async with semaphore:
-                    return await chain.ainvoke(payload)
-            return await chain.ainvoke(payload)
+                    response: TableClassificationBatchResult = await chain.ainvoke(payload)
+            else:
+                response = await chain.ainvoke(payload)
+            return list(response.classifications)
 
-        try:
-            batch_responses = await asyncio.gather(*[_classify_chunk(chunk) for chunk in chunks])
-        except Exception as error:
-            self.logger.error(f"Async table classification failed for {schema_name}.{table_name}: {error}")
-            raise
+        async def _classify_chunk(chunk: list[dict[str, Any]]):
+            outcome = await arun_batch_with_retries(
+                chunk,
+                _invoke,
+                item_name=lambda c: c["column_name"],
+                answer_name=lambda item: item.column_name,
+                max_attempts=max_attempts,
+            )
+            self._check_chunk_outcome(schema_name, table_name, outcome)
+            return outcome
+
+        outcomes = await asyncio.gather(*[_classify_chunk(chunk) for chunk in chunks])
 
         classified_map: dict[str, ColumnClassificationItem] = {}
-        for batch_response in batch_responses:
-            for item in batch_response.classifications:
-                classified_map[item.column_name.strip().lower()] = item
+        for outcome in outcomes:
+            classified_map.update(outcome.answers)
 
         results = self._finalize_table_results(
             schema_name=schema_name,

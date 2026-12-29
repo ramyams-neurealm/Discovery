@@ -158,7 +158,7 @@
 
 import asyncio
 from typing import Any
-from src.agents.compliance_agent import ComplianceAgent
+from src.agents.compliance_agent import ComplianceAgent, fallback_finding
 from src.models.compliance_schemas import (
     AssessmentStatus,
     FrameworkAssessmentResult,
@@ -166,6 +166,9 @@ from src.models.compliance_schemas import (
     RiskBand,
 )
 from src.policies.compliance_mapping import filter_columns_for_framework
+from src.utils.agent_logger import get_agent_logger
+
+logger = get_agent_logger("compliance_service")
 
 
 def calculate_metrics(evaluations: list[Any]) -> FrameworkMetrics:
@@ -241,6 +244,7 @@ class ComplianceService:
         tasks = []
         framework_order: list[str] = []
         empty_framework_results: list[FrameworkAssessmentResult] = []
+        in_scope_by_framework: dict[str, list[dict[str, Any]]] = {}
 
         for fw in selected_frameworks:
             fw_code = fw.upper().strip()
@@ -266,6 +270,7 @@ class ComplianceService:
                 self.agent.evaluate_framework_async(fw_code, table_name, in_scope_cols)
             )
             framework_order.append(fw_code)
+            in_scope_by_framework[fw_code] = in_scope_cols
 
         # Step 2: Execute all requested framework evaluations concurrently
         batch_results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -274,9 +279,24 @@ class ComplianceService:
         completed_results: list[FrameworkAssessmentResult] = []
         for fw_code, batch_output in zip(framework_order, batch_results):
             if isinstance(batch_output, Exception):
-                print(f"\n[ERROR] Evaluation failed for framework '{fw_code}':")
-                import traceback
-                traceback.print_exception(type(batch_output), batch_output, batch_output.__traceback__)
+                # Never let a failed evaluation look like "no columns in scope" (a clean
+                # card): every in-scope column is kept, marked 'Needs review'.
+                logger.error(
+                    f"Evaluation failed for framework '{fw_code}' on table '{table_name}': "
+                    f"{type(batch_output).__name__}: {batch_output}; "
+                    f"{len(in_scope_by_framework[fw_code])} column(s) marked 'Needs review'"
+                )
+                findings = [
+                    fallback_finding(fw_code, table_name, str(c.get("column_name")), 0)
+                    for c in in_scope_by_framework[fw_code]
+                ]
+                completed_results.append(
+                    FrameworkAssessmentResult(
+                        framework_code=fw_code,
+                        metrics=calculate_metrics(findings),
+                        findings=findings,
+                    )
+                )
                 continue
 
             findings = batch_output.evaluations
