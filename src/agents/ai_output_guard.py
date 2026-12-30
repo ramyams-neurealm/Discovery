@@ -51,6 +51,7 @@ class BatchOutcome(Generic[T, R]):
     retried: bool = False
     errors: list[str] = field(default_factory=list)       # one line per failed attempt
     ignored_names: list[str] = field(default_factory=list)  # answers for columns never asked
+    last_error: Exception | None = None                    # kept so callers can raise "from" it
 
     @property
     def complete(self) -> bool:
@@ -125,6 +126,7 @@ def run_batch_with_retries(
             answers = invoke(pending, feedback)
         except Exception as error:  # model/network/parse failure: ask again
             outcome.errors.append(f"attempt {outcome.attempts}: {type(error).__name__}: {error}")
+            outcome.last_error = error
             feedback = feedback_for_error(error)
             continue
         pending = _absorb(
@@ -158,6 +160,7 @@ async def arun_batch_with_retries(
             answers = await invoke(pending, feedback)
         except Exception as error:
             outcome.errors.append(f"attempt {outcome.attempts}: {type(error).__name__}: {error}")
+            outcome.last_error = error
             feedback = feedback_for_error(error)
             continue
         pending = _absorb(

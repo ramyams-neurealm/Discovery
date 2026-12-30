@@ -2969,11 +2969,13 @@ import asyncio
 import hashlib
 import json
 import logging
+import time
 from types import SimpleNamespace
 from typing import Any
 
 from langgraph.graph import END, START, StateGraph
 from src.agents.ai_usage import AIUsageTracker, track_stage
+from src.orchestration.stage_retry import describe_error, is_temporary_error, retry_settings
 
 from src.models.enums import DisplayClassification
 from src.models.schemas import ClassificationResult
@@ -2989,6 +2991,36 @@ from src.tools.classification_policy import (
 
 logger = logging.getLogger(__name__)
 usage_logger = get_agent_logger("ai_usage")
+retry_logger = get_agent_logger("stage_retry")
+
+# Progress shown while a stage waits for its next attempt (each stage's starting value).
+_STAGE_PROGRESS = {
+    "COLUMN_CLASSIFICATION": 40,
+    "DEPENDENCY_MAPPING": 65,
+    "REGULATORY_COMPLIANCE": 78,
+}
+
+
+def wants_classification(state: DiscoveryState) -> bool:
+    return "COLUMN_CLASSIFICATION" in state.get("effective_scopes", [])
+
+
+def wants_dependencies(state: DiscoveryState) -> bool:
+    return "DEPENDENCY_MAP" in state.get("effective_scopes", [])
+
+
+def wants_compliance(state: DiscoveryState) -> bool:
+    return "REGULATORY_COMPLIANCE" in state.get("effective_scopes", []) or bool(
+        state.get("selected_frameworks")
+    )
+
+
+# Optional steps in run order: (graph node, stage name, "does this run need it?").
+OPTIONAL_STEPS = (
+    ("classification", "COLUMN_CLASSIFICATION", wants_classification),
+    ("dependency_mapping", "DEPENDENCY_MAPPING", wants_dependencies),
+    ("compliance", "REGULATORY_COMPLIANCE", wants_compliance),
+)
 
 
 def _synthesize_table_ddl(obj: dict[str, Any]) -> str:
@@ -3624,28 +3656,98 @@ class DiscoverySupervisor:
 
         return tracked
 
+    def _with_stage_retry(self, stage_name: str, node, applies):
+        """Run a stage again (bounded) when it fails with a temporary error.
+
+        Any other error, or a temporary one after the last attempt, is raised
+        exactly as before, so the stage and the run end FAILED.
+        """
+
+        def with_retry(state: DiscoveryState) -> DiscoveryState:
+            if not applies(state):
+                return node(state)
+            run_id = state["discovery_run_id"]
+            max_retries, base_delay = retry_settings(
+                getattr(self.classification_agent, "settings", None)
+            )
+            total = max_retries + 1
+            attempt = 1
+            while True:
+                try:
+                    return node(state)
+                except Exception as error:
+                    if attempt >= total or not is_temporary_error(error):
+                        if attempt > 1:
+                            retry_logger.error(
+                                f"{stage_name} in run {run_id} failed on attempt {attempt} of "
+                                f"{total}: {type(error).__name__}"
+                            )
+                        raise
+                    wait = base_delay * attempt
+                    attempt += 1
+                    label = describe_error(error)
+                    retry_logger.warn(
+                        f"{stage_name} in run {run_id} hit a temporary error ({label}); "
+                        f"retrying in {wait:g}s (attempt {attempt} of {total})"
+                    )
+                    self._mark_retry(run_id, stage_name, attempt, total, label, wait)
+                    time.sleep(wait)
+
+        return with_retry
+
+    def _mark_retry(
+        self, run_id: Any, stage_name: str, attempt: int, total: int, label: str, wait: float
+    ) -> None:
+        """Show the stage as retrying. Best effort: a status update never stops the retry."""
+        message = (
+            f"Temporary error ({label}); retrying in {wait:g}s - attempt {attempt} of {total}"
+        )
+        try:
+            self.repository.mark_stage_retry(run_id, stage_name, attempt, message)
+            self.repository.update_run_status(
+                run_id, "RUNNING", stage_name, _STAGE_PROGRESS.get(stage_name)
+            )
+        except Exception as error:
+            retry_logger.warn(
+                f"Could not record retry of {stage_name} in run {run_id}: "
+                f"{type(error).__name__}"
+            )
+
+    @staticmethod
+    def _route_after(node_name: str):
+        """Graph engineering: go straight to the next step this run needs (else the report)."""
+        names = [name for name, _, _ in OPTIONAL_STEPS]
+        later = OPTIONAL_STEPS[names.index(node_name) + 1:] if node_name in names else OPTIONAL_STEPS
+
+        def route(state: DiscoveryState) -> str:
+            for name, _, applies in later:
+                if applies(state):
+                    return name
+            return "report"
+
+        return route, [name for name, _, _ in later] + ["report"]
+
     def _build_graph(self):
         graph = StateGraph(DiscoveryState)
         graph.add_node("metadata_and_profiling", self._metadata)
-        graph.add_node("classification", self._with_ai_usage(
-            "COLUMN_CLASSIFICATION",
-            self._classify,
-            lambda state: "COLUMN_CLASSIFICATION" in state.get("effective_scopes", []),
-        ))
-        graph.add_node("dependency_mapping", self._dependencies)
-        graph.add_node("compliance", self._with_ai_usage(
-            "REGULATORY_COMPLIANCE",
-            self._compliance,
-            lambda state: "REGULATORY_COMPLIANCE" in state.get("effective_scopes", [])
-            or bool(state.get("selected_frameworks")),
-        ))
+        stage_nodes = {
+            "classification": self._classify,
+            "dependency_mapping": self._dependencies,
+            "compliance": self._compliance,
+        }
+        ai_steps = {"COLUMN_CLASSIFICATION", "REGULATORY_COMPLIANCE"}
+        for name, stage_name, applies in OPTIONAL_STEPS:
+            # Retry sits inside usage tracking, so AI usage adds up across attempts.
+            node = self._with_stage_retry(stage_name, stage_nodes[name], applies)
+            if stage_name in ai_steps:
+                node = self._with_ai_usage(stage_name, node, applies)
+            graph.add_node(name, node)
         graph.add_node("report", self._report)
 
         graph.add_edge(START, "metadata_and_profiling")
-        graph.add_edge("metadata_and_profiling", "classification")
-        graph.add_edge("classification", "dependency_mapping")
-        graph.add_edge("dependency_mapping", "compliance")
-        graph.add_edge("compliance", "report")
+        for source in ["metadata_and_profiling"] + [name for name, _, _ in OPTIONAL_STEPS]:
+            route, destinations = self._route_after(source)
+            graph.add_conditional_edges(source, route, destinations)
         graph.add_edge("report", END)
         return graph.compile()
 
