@@ -551,6 +551,12 @@ from src.agents.ai_output_guard import (
     run_batch_with_retries,
 )
 from src.agents.base import BaseAgent
+from src.agents.prompt_guard import (
+    DATA_ONLY_RULE,
+    REVIEW_NOTE,
+    InputGuardReport,
+    check_table_inputs,
+)
 from src.models.enums import DisplayClassification
 from src.models.llm_client import build_llm
 from src.models.schemas import (
@@ -701,6 +707,45 @@ class DataClassificationAgent(BaseAgent):
 
         return results
 
+    def _guard_inputs(
+        self,
+        schema_name: str,
+        table_name: str,
+        columns: list[dict[str, Any]],
+        ctx_fields: dict[str, str],
+        table_dependencies: dict[str, list[str]] | None,
+    ) -> InputGuardReport:
+        """Remove instruction-like text from the DDL sent to the AI and report what was found."""
+        deps = table_dependencies or {}
+        report = check_table_inputs(
+            schema_name=schema_name,
+            table_name=table_name,
+            column_names=[c.get("column_name") for c in columns],
+            ddl=ctx_fields["table_ddl"],
+            extra_texts=[
+                *deps.get("outgoing_foreign_keys", []),
+                *deps.get("incoming_foreign_keys", []),
+            ],
+        )
+        ctx_fields["table_ddl"] = report.clean_ddl
+        if report.suspicious:
+            self.logger.warn(
+                f"Prompt-injection check on {schema_name}.{table_name}: found {report.summary()}; "
+                f"affected column(s) flagged for human review"
+            )
+        return report
+
+    @staticmethod
+    def _flag_affected(results: list[ClassificationResult], report: InputGuardReport) -> None:
+        """Columns whose inputs looked like instructions always go to human review."""
+        if not report.suspicious:
+            return
+        for result in results:
+            if report.is_column_affected(result.column_name):
+                result.needs_human_review = True
+                if REVIEW_NOTE not in (result.reason or ""):
+                    result.reason = f"{result.reason or ''} {REVIEW_NOTE}".strip()
+
     def _check_chunk_outcome(self, schema_name: str, table_name: str, outcome: Any) -> None:
         """Log retries/ignored answers; fail loudly only if the AI never answered at all."""
         for err in outcome.errors:
@@ -740,7 +785,7 @@ class DataClassificationAgent(BaseAgent):
         structured_llm = llm.with_structured_output(TableClassificationBatchResult)
 
         prompt = ChatPromptTemplate.from_messages([
-            ("system", TABLE_CLASSIFICATION_SYSTEM_PROMPT),
+            ("system", TABLE_CLASSIFICATION_SYSTEM_PROMPT + DATA_ONLY_RULE),
             (
                 "human",
                 "Schema: {schema_name}\n"
@@ -755,6 +800,7 @@ class DataClassificationAgent(BaseAgent):
         ctx_fields = self._format_table_context(
             schema_name, table_name, table_ddl, table_dependencies
         )
+        guard = self._guard_inputs(schema_name, table_name, columns, ctx_fields, table_dependencies)
 
         chunks = [
             columns[i : i + TABLE_BATCH_CHUNK_SIZE]
@@ -797,6 +843,7 @@ class DataClassificationAgent(BaseAgent):
             columns=columns,
             classified_map=classified_map,
         )
+        self._flag_affected(results, guard)
         self.logger.info(
             f"Completed classification for {schema_name}.{table_name}: {len(results)} column(s)"
         )
@@ -820,7 +867,7 @@ class DataClassificationAgent(BaseAgent):
         structured_llm = llm.with_structured_output(TableClassificationBatchResult)
 
         prompt = ChatPromptTemplate.from_messages([
-            ("system", TABLE_CLASSIFICATION_SYSTEM_PROMPT),
+            ("system", TABLE_CLASSIFICATION_SYSTEM_PROMPT + DATA_ONLY_RULE),
             (
                 "human",
                 "Schema: {schema_name}\n"
@@ -835,6 +882,7 @@ class DataClassificationAgent(BaseAgent):
         ctx_fields = self._format_table_context(
             schema_name, table_name, table_ddl, table_dependencies
         )
+        guard = self._guard_inputs(schema_name, table_name, columns, ctx_fields, table_dependencies)
 
         chunks = [
             columns[i : i + TABLE_BATCH_CHUNK_SIZE]
@@ -887,6 +935,7 @@ class DataClassificationAgent(BaseAgent):
             columns=columns,
             classified_map=classified_map,
         )
+        self._flag_affected(results, guard)
         self.logger.info(
             f"Completed async classification for {schema_name}.{table_name}: {len(results)} column(s)"
         )
