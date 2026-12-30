@@ -322,6 +322,13 @@ class Settings(BaseSettings):
         le=600,
     )
 
+    # AI prices in USD per 1 million tokens, used only to estimate the cost
+    # of each run (defaults: gpt-4o list prices). Override in .env, e.g.
+    # AI_INPUT_COST_PER_MILLION=2.5
+    ai_input_cost_per_million: float = Field(default=2.50, ge=0)
+    ai_cached_input_cost_per_million: float = Field(default=1.25, ge=0)
+    ai_output_cost_per_million: float = Field(default=10.00, ge=0)
+
     # ============================================================
     # Classification configuration
     # ============================================================
