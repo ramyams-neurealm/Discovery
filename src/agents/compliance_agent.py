@@ -88,6 +88,7 @@ from typing import Any
 from langchain_core.prompts import ChatPromptTemplate
 from src.agents.ai_output_guard import max_attempts_from, run_batch_with_retries
 from src.agents.base import BaseAgent
+from src.agents.prompt_guard import DATA_ONLY_RULE, REVIEW_NOTE, check_table_inputs
 from src.models.llm_client import build_llm
 from src.models.compliance_schemas import ColumnComplianceFinding, FrameworkBatchOutput
 from src.prompts.compliance_prompts import FRAMEWORK_PROMPTS
@@ -119,6 +120,15 @@ def fallback_finding(
         finding=AI_FALLBACK_FINDING.format(framework=framework_code, attempts=attempts),
         recommendation=AI_FALLBACK_RECOMMENDATION.format(framework=framework_code),
     )
+
+
+def cap_for_review(finding: ColumnComplianceFinding) -> ColumnComplianceFinding:
+    """A column whose inputs looked like instructions to the AI is never 'Good'."""
+    if finding.status == "Good":
+        finding.status = "Needs review"
+    if REVIEW_NOTE not in (finding.finding or ""):
+        finding.finding = f"{finding.finding or ''} {REVIEW_NOTE}".strip()
+    return finding
 
 
 class ComplianceAgent(BaseAgent):
@@ -163,7 +173,22 @@ class ComplianceAgent(BaseAgent):
         system_prompt = FRAMEWORK_PROMPTS.get(
             fw,
             f"You are a regulatory compliance auditor for {fw}. Evaluate the columns and provide findings.",
+        ) + DATA_ONLY_RULE
+
+        guard = check_table_inputs(
+            table_name=table_name,
+            column_names=[c.get("column_name") for c in columns],
+            extra_texts=sorted({
+                str(grantee)
+                for c in columns
+                for grantee in ((c.get("posture_signals") or {}).get("select_grantees") or [])
+            }),
         )
+        if guard.suspicious:
+            self.logger.warn(
+                f"Prompt-injection check for {fw} on table {table_name}: found {guard.summary()}; "
+                f"affected column(s) capped at 'Needs review'"
+            )
 
         llm = build_llm(self.settings, self.key_vault)
         structured_llm = llm.with_structured_output(FrameworkBatchOutput)
@@ -216,6 +241,8 @@ class ComplianceAgent(BaseAgent):
             else:
                 answer.column_name = name
                 answer.table_name = table_name
+            if guard.is_column_affected(name):
+                answer = cap_for_review(answer)
             evaluations.append(answer)
 
         if outcome.unanswered:
