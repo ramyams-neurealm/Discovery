@@ -550,6 +550,7 @@ from src.agents.ai_output_guard import (
     normalize_name,
     run_batch_with_retries,
 )
+from src.agents.ai_usage import note_usage
 from src.agents.base import BaseAgent
 from src.agents.prompt_guard import (
     DATA_ONLY_RULE,
@@ -729,6 +730,7 @@ class DataClassificationAgent(BaseAgent):
         )
         ctx_fields["table_ddl"] = report.clean_ddl
         if report.suspicious:
+            note_usage(guard_flagged_requests=1)
             self.logger.warn(
                 f"Prompt-injection check on {schema_name}.{table_name}: found {report.summary()}; "
                 f"affected column(s) flagged for human review"
@@ -748,6 +750,7 @@ class DataClassificationAgent(BaseAgent):
 
     def _check_chunk_outcome(self, schema_name: str, table_name: str, outcome: Any) -> None:
         """Log retries/ignored answers; fail loudly only if the AI never answered at all."""
+        note_usage(retries=outcome.attempts - 1, fallbacks=len(outcome.unanswered))
         for err in outcome.errors:
             self.logger.warn(f"Classification of {schema_name}.{table_name}: {err}")
         if outcome.ignored_names:

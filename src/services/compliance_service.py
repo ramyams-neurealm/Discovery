@@ -158,6 +158,7 @@
 
 import asyncio
 from typing import Any
+from src.agents.ai_usage import note_usage
 from src.agents.compliance_agent import ComplianceAgent, fallback_finding
 from src.models.compliance_schemas import (
     AssessmentStatus,
@@ -290,6 +291,7 @@ class ComplianceService:
                     fallback_finding(fw_code, table_name, str(c.get("column_name")), 0)
                     for c in in_scope_by_framework[fw_code]
                 ]
+                note_usage(fallbacks=len(findings))
                 completed_results.append(
                     FrameworkAssessmentResult(
                         framework_code=fw_code,

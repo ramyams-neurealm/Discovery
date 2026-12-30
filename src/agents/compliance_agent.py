@@ -87,6 +87,7 @@ import asyncio
 from typing import Any
 from langchain_core.prompts import ChatPromptTemplate
 from src.agents.ai_output_guard import max_attempts_from, run_batch_with_retries
+from src.agents.ai_usage import note_usage
 from src.agents.base import BaseAgent
 from src.agents.prompt_guard import DATA_ONLY_RULE, REVIEW_NOTE, check_table_inputs
 from src.models.llm_client import build_llm
@@ -185,6 +186,7 @@ class ComplianceAgent(BaseAgent):
             }),
         )
         if guard.suspicious:
+            note_usage(guard_flagged_requests=1)
             self.logger.warn(
                 f"Prompt-injection check for {fw} on table {table_name}: found {guard.summary()}; "
                 f"affected column(s) capped at 'Needs review'"
@@ -222,6 +224,7 @@ class ComplianceAgent(BaseAgent):
             max_attempts=max_attempts_from(self.settings),
             prefer=_stricter,
         )
+        note_usage(retries=outcome.attempts - 1, fallbacks=len(outcome.unanswered))
 
         for err in outcome.errors:
             self.logger.warn(f"Compliance {fw} on table {table_name}: {err}")

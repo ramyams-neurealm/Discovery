@@ -2973,6 +2973,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from langgraph.graph import END, START, StateGraph
+from src.agents.ai_usage import AIUsageTracker, track_stage
 
 from src.models.enums import DisplayClassification
 from src.models.schemas import ClassificationResult
@@ -2980,12 +2981,14 @@ from src.orchestration.state import DiscoveryState
 from src.repositories.compliance_repository import ComplianceRepository
 from src.repositories.discovery_repository import DiscoveryRepository
 from src.services.compliance_service import ComplianceService
+from src.utils.agent_logger import get_agent_logger
 from src.tools.classification_policy import (
     build_classification_summary,
     reconcile_linked_identifiers,
 )
 
 logger = logging.getLogger(__name__)
+usage_logger = get_agent_logger("ai_usage")
 
 
 def _synthesize_table_ddl(obj: dict[str, Any]) -> str:
@@ -3595,12 +3598,47 @@ class DiscoverySupervisor:
         )
         return {**state, "report": report, "status": "SUCCEEDED"}
 
+    def _record_ai_usage(self, run_id: Any, stage_name: str, usage: AIUsageTracker) -> None:
+        """Log and store one stage's AI usage. Observability never fails a run."""
+        usage_logger.info(usage.summary_line(stage_name, run_id))
+        try:
+            self.repository.save_stage_ai_usage(run_id, stage_name, usage.to_dict())
+        except Exception as error:
+            usage_logger.warn(
+                f"Could not save AI usage for {stage_name} in run {run_id} "
+                f"(is sql/018_add_stage_ai_usage.sql applied?): {type(error).__name__}: {error}"
+            )
+
+    def _with_ai_usage(self, stage_name: str, node, applies):
+        """Wrap an AI step so every AI call inside it is counted, then logged and saved."""
+
+        def tracked(state: DiscoveryState) -> DiscoveryState:
+            if not applies(state):
+                return node(state)
+            settings = getattr(self.classification_agent, "settings", None)
+            with track_stage(settings) as usage:
+                try:
+                    return node(state)
+                finally:
+                    self._record_ai_usage(state["discovery_run_id"], stage_name, usage)
+
+        return tracked
+
     def _build_graph(self):
         graph = StateGraph(DiscoveryState)
         graph.add_node("metadata_and_profiling", self._metadata)
-        graph.add_node("classification", self._classify)
+        graph.add_node("classification", self._with_ai_usage(
+            "COLUMN_CLASSIFICATION",
+            self._classify,
+            lambda state: "COLUMN_CLASSIFICATION" in state.get("effective_scopes", []),
+        ))
         graph.add_node("dependency_mapping", self._dependencies)
-        graph.add_node("compliance", self._compliance)
+        graph.add_node("compliance", self._with_ai_usage(
+            "REGULATORY_COMPLIANCE",
+            self._compliance,
+            lambda state: "REGULATORY_COMPLIANCE" in state.get("effective_scopes", [])
+            or bool(state.get("selected_frameworks")),
+        ))
         graph.add_node("report", self._report)
 
         graph.add_edge(START, "metadata_and_profiling")

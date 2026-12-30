@@ -419,6 +419,26 @@ class DiscoveryRepository:
                 "error_message": error_message,
             })
 
+    def save_stage_ai_usage(
+        self,
+        run_id: UUID | str,
+        stage_name: str,
+        ai_usage: dict[str, Any],
+    ) -> None:
+        """Store AI usage totals (tokens, estimated cost, time, retries) with one stage."""
+        query = text("""
+            UPDATE demooc28.discovery_run_stages
+            SET ai_usage = CAST(:ai_usage AS JSONB)
+            WHERE discovery_run_id = CAST(:run_id AS UUID)
+              AND stage_name = CAST(:stage_name AS VARCHAR(64))
+        """)
+        with self.database.connect() as connection:
+            connection.execute(query, {
+                "run_id": str(run_id),
+                "stage_name": stage_name,
+                "ai_usage": json.dumps(ai_usage),
+            })
+
     def save_discovered_object(
         self,
         run_id: UUID | str,
@@ -2780,9 +2800,8 @@ class DiscoveryRepository:
         self,
         run_id: UUID | str,
     ) -> list[dict[str, Any]]:
-        """Return all progress stages for one discovery run."""
-        query = text("""
-            SELECT
+        """Return all progress stages for one discovery run, with AI usage when recorded."""
+        columns = """
                 stage_id,
                 discovery_run_id,
                 stage_name,
@@ -2796,17 +2815,29 @@ class DiscoveryRepository:
                 started_at,
                 completed_at,
                 created_at,
-                updated_at
+                updated_at"""
+        with_usage = text(f"""
+            SELECT {columns},
+                ai_usage
+            FROM demooc28.discovery_run_stages
+            WHERE discovery_run_id = :run_id
+            ORDER BY stage_id
+        """)
+        without_usage = text(f"""
+            SELECT {columns}
             FROM demooc28.discovery_run_stages
             WHERE discovery_run_id = :run_id
             ORDER BY stage_id
         """)
 
-        with self.database.connect() as connection:
-            rows = connection.execute(
-                query,
-                {"run_id": str(run_id)},
-            ).mappings().all()
+        params = {"run_id": str(run_id)}
+        try:
+            with self.database.connect() as connection:
+                rows = connection.execute(with_usage, params).mappings().all()
+        except Exception:
+            # The ai_usage column (sql/018) may not be added yet: keep the page working.
+            with self.database.connect() as connection:
+                rows = connection.execute(without_usage, params).mappings().all()
 
         return [dict(row) for row in rows]
 
