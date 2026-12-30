@@ -439,6 +439,33 @@ class DiscoveryRepository:
                 "ai_usage": json.dumps(ai_usage),
             })
 
+    def mark_stage_retry(
+        self,
+        run_id: UUID | str,
+        stage_name: str,
+        attempt_number: int,
+        message: str,
+    ) -> None:
+        """Put a stage that hit a temporary error back to RUNNING for its next attempt."""
+        query = text("""
+            UPDATE demooc28.discovery_run_stages
+            SET stage_status = 'RUNNING',
+                attempt_number = CAST(:attempt_number AS INTEGER),
+                message = CAST(:message AS TEXT),
+                error_code = NULL,
+                error_message = NULL,
+                completed_at = NULL
+            WHERE discovery_run_id = CAST(:run_id AS UUID)
+              AND stage_name = CAST(:stage_name AS VARCHAR(64))
+        """)
+        with self.database.connect() as connection:
+            connection.execute(query, {
+                "run_id": str(run_id),
+                "stage_name": stage_name,
+                "attempt_number": attempt_number,
+                "message": message,
+            })
+
     def save_discovered_object(
         self,
         run_id: UUID | str,

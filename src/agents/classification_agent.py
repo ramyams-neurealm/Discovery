@@ -764,7 +764,8 @@ class DataClassificationAgent(BaseAgent):
                 f"{outcome.attempts} attempt(s): {outcome.errors[-1]}"
             )
             self.logger.error(message)
-            raise RuntimeError(message)
+            # "from" keeps the real cause (e.g. a timeout) so the stage retry can see it.
+            raise RuntimeError(message) from outcome.last_error
         if outcome.unanswered:
             self.logger.error(
                 f"Classification of {schema_name}.{table_name}: {len(outcome.unanswered)} column(s) "
