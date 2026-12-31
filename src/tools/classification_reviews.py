@@ -17,8 +17,14 @@ from src.models.enums import DisplayClassification
 
 CONFIRMED = "CONFIRMED"
 CORRECTED = "CORRECTED"
-REVIEWED_STATUSES = {CONFIRMED, CORRECTED}
-HUMAN_CLASSIFIER = "HUMAN_REVIEW"
+# Values allowed by the live column_classifications CHECK constraints:
+# verification_status IN (PROVISIONAL, REVIEWED, CONFIRMED, REJECTED) and
+# classifier_type IN (GPT_4O, RULE_BASED, HUMAN_OVERRIDE). Any human decision
+# (confirm or correct) makes the final label person-verified: CONFIRMED +
+# HUMAN_OVERRIDE. Which of the two it was stays in classification_reviews.decision
+# and in the reason text.
+VERIFIED_BY_PERSON = "CONFIRMED"
+HUMAN_CLASSIFIER = "HUMAN_OVERRIDE"
 
 
 def column_key(schema_name: Any, table_name: Any, column_name: Any) -> tuple[str, str, str]:
@@ -81,7 +87,7 @@ def apply_reviews(
             "confidence": 1.0,
             "needs_human_review": False,
             "reason": reason,
-            "verification_status": decision,
+            "verification_status": VERIFIED_BY_PERSON,
         }))
     return updated, applied, stale
 

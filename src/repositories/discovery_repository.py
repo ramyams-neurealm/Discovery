@@ -560,8 +560,8 @@ class DiscoveryRepository:
                 is_sensitive = :is_sensitive,
                 needs_human_review = FALSE,
                 review_reason = :review_reason,
-                verification_status = :decision,
-                classifier_type = 'HUMAN_REVIEW'
+                verification_status = 'CONFIRMED',
+                classifier_type = 'HUMAN_OVERRIDE'
             WHERE discovery_run_id = CAST(:run_id AS UUID)
               AND classification_id = :classification_id
         """)
@@ -588,7 +588,6 @@ class DiscoveryRepository:
                 "sensitive_data_type": sensitive_data_type,
                 "is_sensitive": display_classification != "PUBLIC",
                 "review_reason": review_reason,
-                "decision": decision,
                 "run_id": str(run_id),
                 "classification_id": current["classification_id"],
             })
@@ -868,10 +867,12 @@ class DiscoveryRepository:
         raw_reason = payload.get("reason")
         clean_reason = " ".join(str(raw_reason).split()).strip() if raw_reason else None
         # A remembered human decision (Phase 5) is saved as such, not as a GPT answer.
+        # Only values allowed by the table's CHECK constraints are written.
         verification_status = str(payload.get("verification_status") or "PROVISIONAL").upper()
-        classifier_type = (
-            "HUMAN_REVIEW" if verification_status in ("CONFIRMED", "CORRECTED") else "GPT_4O"
-        )
+        if verification_status in ("CONFIRMED", "CORRECTED"):
+            verification_status, classifier_type = "CONFIRMED", "HUMAN_OVERRIDE"
+        else:
+            verification_status, classifier_type = "PROVISIONAL", "GPT_4O"
 
         with self.database.connect() as connection:
             classification_id = connection.execute(

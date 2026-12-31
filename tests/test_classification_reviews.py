@@ -62,7 +62,7 @@ class TestApplyReviews:
         assert (applied, stale) == (1, 0)
         assert out.display_classification == DC.PHI and out.sensitive_data_type == "DIAGNOSIS"
         assert out.is_sensitive is True and out.confidence == 1.0
-        assert out.needs_human_review is False and out.verification_status == "CORRECTED"
+        assert out.needs_human_review is False and out.verification_status == "CONFIRMED"
         assert out.reason == "Corrected by a person: lab result field"
 
     def test_confirmation_keeps_label_and_clears_review(self):
@@ -281,6 +281,7 @@ class TestRepository:
         assert remember["ai_display_classification"] == "PII" and remember["decision"] == "CORRECTED"
         assert remember["connection_id"] == 125 and remember["data_type"] == "text"
         assert "UPDATE demooc28.column_classifications" in apply_sql and "needs_human_review = FALSE" in apply_sql
+        assert "verification_status = 'CONFIRMED'" in apply_sql and "classifier_type = 'HUMAN_OVERRIDE'" in apply_sql
         assert apply["review_reason"] == "Corrected by a person: lab field"
         assert apply["is_sensitive"] is True and apply["classification_id"] == 42
 
@@ -300,7 +301,13 @@ class TestRepository:
         DiscoveryRepository(database).save_classification(
             "run-1", 5, result(verification_status="CORRECTED"))
         params = database.executed[0][1]
-        assert params["classifier_type"] == "HUMAN_REVIEW" and params["verification_status"] == "CORRECTED"
+        assert params["classifier_type"] == "HUMAN_OVERRIDE" and params["verification_status"] == "CONFIRMED"
+
+    def test_unknown_status_is_saved_as_provisional(self):
+        database = FakeDatabase()
+        DiscoveryRepository(database).save_classification("run-1", 5, result(verification_status="maybe"))
+        params = database.executed[0][1]
+        assert params["classifier_type"] == "GPT_4O" and params["verification_status"] == "PROVISIONAL"
 
     def test_ai_answer_is_saved_as_provisional(self):
         database = FakeDatabase()
@@ -348,7 +355,7 @@ class TestClassificationStep:
         state = classifying_supervisor(repository)._classify(classify_state())
         by_name = {r.column_name: r for r in state["classifications"]}
         assert by_name["email"].display_classification == DC.PHI
-        assert by_name["email"].verification_status == "CORRECTED"
+        assert by_name["email"].verification_status == "CONFIRMED"
         assert by_name["name"].verification_status == "PROVISIONAL"
         repository.get_classification_reviews_for_connection.assert_called_once_with(125)
         message = repository.update_stage.call_args_list[-1].args[3]
@@ -375,3 +382,35 @@ class TestClassificationStep:
         repository.save_classifications.return_value = []
         state = classifying_supervisor(repository)._classify(classify_state())
         assert [r.verification_status for r in state["classifications"]] == ["PROVISIONAL", "PROVISIONAL"]
+
+
+# --------------------------------------------------------------------------- #
+# 5. Only values the live database accepts are ever written
+# --------------------------------------------------------------------------- #
+
+# Copied from the CHECK constraints on demooc28.column_classifications (read on 31-Dec).
+LIVE_VERIFICATION_STATUS = {"PROVISIONAL", "REVIEWED", "CONFIRMED", "REJECTED"}
+LIVE_CLASSIFIER_TYPE = {"GPT_4O", "RULE_BASED", "HUMAN_OVERRIDE"}
+
+
+class TestLiveDatabaseRules:
+    @pytest.mark.parametrize("status", ["PROVISIONAL", "CONFIRMED", "CORRECTED", "anything"])
+    def test_saved_values_are_allowed(self, status):
+        database = FakeDatabase()
+        DiscoveryRepository(database).save_classification("r", 5, result(verification_status=status))
+        params = database.executed[0][1]
+        assert params["verification_status"] in LIVE_VERIFICATION_STATUS
+        assert params["classifier_type"] in LIVE_CLASSIFIER_TYPE
+
+    def test_review_update_values_are_allowed(self):
+        database = FakeDatabase()
+        DiscoveryRepository(database).save_classification_review("r", dict(CURRENT), "CORRECTED", "PHI", None, None)
+        apply_sql = database.executed[1][0]
+        status = apply_sql.split("verification_status = '")[1].split("'")[0]
+        classifier = apply_sql.split("classifier_type = '")[1].split("'")[0]
+        assert status in LIVE_VERIFICATION_STATUS and classifier in LIVE_CLASSIFIER_TYPE
+
+    def test_applied_reviews_use_allowed_status(self):
+        for decision in ("CONFIRMED", "CORRECTED"):
+            [out], _, _ = cr.apply_reviews([result()], {KEY: review(decision=decision)}, {})
+            assert out.verification_status in LIVE_VERIFICATION_STATUS
