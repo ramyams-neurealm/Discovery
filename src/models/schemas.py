@@ -476,7 +476,7 @@ class ClassificationResult(BaseModel):
     confidence: float = Field(ge=0, le=1)
     needs_human_review: bool = False
     reason: str | None = None
-    # PROVISIONAL = AI answer; CONFIRMED / CORRECTED = decided by a person (Phase 5).
+    # PROVISIONAL = AI answer; CONFIRMED = final label verified by a person (Phase 5).
     verification_status: str = "PROVISIONAL"
 
 
