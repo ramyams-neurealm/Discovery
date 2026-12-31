@@ -15,7 +15,7 @@ from fastapi import (
 )
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, ProgrammingError
 
 from src.api.dependencies import get_database
 from src.jobs.discovery_runner import run_discovery_background
@@ -26,6 +26,7 @@ from src.models.schemas import (
     ConnectionInput,
     ConnectionUpdate,
     DiscoveryRunRequest,
+    ReviewClassificationRequest,
 )
 from src.models.compliance_schemas import (
     RemediateFindingRequest,
@@ -745,6 +746,79 @@ def get_classifications(
     repository = _get_repository(database)
     _require_discovery_run(repository, run_id)
     return repository.get_classifications_result(run_id)
+
+
+@router.get("/discovery-runs/{run_id}/review-queue")
+def get_classification_review_queue(
+    run_id: UUID,
+    database: MetadataDatabase = Depends(get_database),
+) -> dict[str, Any]:
+    """Columns the AI was unsure about (or that changed since a review), waiting for a person."""
+    repository = _get_repository(database)
+    _require_discovery_run(repository, run_id)
+    items = repository.get_review_queue(run_id)
+    return {"discovery_run_id": str(run_id), "total": len(items), "items": items}
+
+
+@router.patch("/discovery-runs/{run_id}/classifications/{classification_id}")
+def review_classification(
+    run_id: UUID,
+    classification_id: int,
+    payload: ReviewClassificationRequest,
+    database: MetadataDatabase = Depends(get_database),
+) -> dict[str, Any]:
+    """A person confirms or corrects one column's label; it is remembered for future scans."""
+    repository = _get_repository(database)
+    _require_discovery_run(repository, run_id)
+    current = repository.get_classification_for_review(run_id, classification_id)
+    if current is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "error_code": "CLASSIFICATION_NOT_FOUND",
+                "message": "Classification not found in this discovery run.",
+            },
+        )
+
+    if payload.decision == "CONFIRM":
+        decision = "CONFIRMED"
+        label = str(current["display_classification"]).upper()
+        subtype = current.get("sensitive_data_type")
+    else:
+        decision = "CORRECTED"
+        label = payload.display_classification.value
+        subtype = payload.sensitive_data_type
+    subtype = str(subtype).strip().upper() if subtype and str(subtype).strip() else None
+    if label == "PUBLIC":
+        subtype = None
+    note = " ".join(payload.note.split()) if payload.note and payload.note.strip() else None
+
+    try:
+        repository.save_classification_review(
+            run_id, current, decision, label, subtype, note
+        )
+    except ProgrammingError as error:
+        logger.error("Saving classification review failed: %s", error.__class__.__name__)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "error_code": "CLASSIFICATION_REVIEWS_NOT_ENABLED",
+                "message": "Reviews are not enabled yet (apply sql/019_add_classification_reviews.sql).",
+            },
+        ) from error
+
+    return {
+        "classification_id": classification_id,
+        "column": f"{current['schema_name']}.{current['table_name']}.{current['column_name']}",
+        "decision": decision,
+        "display_classification": label,
+        "sensitive_data_type": subtype,
+        "note": note,
+        "message": (
+            "Saved. The label is updated in this run and will be used in every future "
+            "scan of this connection; compliance scores update on the next scan."
+        ),
+    }
 
 
 @router.get("/discovery-runs/{run_id}/dependencies")

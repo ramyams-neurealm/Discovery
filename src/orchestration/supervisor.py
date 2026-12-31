@@ -2988,10 +2988,12 @@ from src.tools.classification_policy import (
     build_classification_summary,
     reconcile_linked_identifiers,
 )
+from src.tools.classification_reviews import apply_reviews, current_data_types
 
 logger = logging.getLogger(__name__)
 usage_logger = get_agent_logger("ai_usage")
 retry_logger = get_agent_logger("stage_retry")
+review_logger = get_agent_logger("classification_reviews")
 
 # Progress shown while a stage waits for its next attempt (each stage's starting value).
 _STAGE_PROGRESS = {
@@ -3293,6 +3295,12 @@ class DiscoverySupervisor:
 
             # 4. Resume deterministic FK reconciliation & persistence
             results = reconcile_linked_identifiers(results, objects)
+            # 5. Human decisions remembered from earlier reviews win over the AI (Phase 5)
+            results, reviewed_count, changed_count = apply_reviews(
+                results,
+                self._remembered_reviews(state["connection_id"]),
+                current_data_types(profiles),
+            )
             summary = build_classification_summary(objects, profiles, results)
             ids = {
                 (p["schema_name"], p["table_name"], p["column_name"]): p["column_id"]
@@ -3306,6 +3314,11 @@ class DiscoverySupervisor:
                 f"({cached_table_count} cached, {len(uncached_tables_map)} analyzed via LLM); "
                 f"{summary['excluded_columns']} excluded because they had no eligible table profile."
             )
+            if reviewed_count or changed_count:
+                message += (
+                    f" {reviewed_count} column(s) use a person's earlier review"
+                    + (f"; {changed_count} changed since review and need review again." if changed_count else ".")
+                )
             self.repository.update_stage(
                 run_id,
                 "COLUMN_CLASSIFICATION",
@@ -3336,6 +3349,17 @@ class DiscoverySupervisor:
                 run_id, "FAILED", "COLUMN_CLASSIFICATION", 40, "CLASSIFICATION_FAILED", safe
             )
             raise
+
+    def _remembered_reviews(self, connection_id: Any) -> dict:
+        """Earlier human decisions for this connection. Never fails the scan."""
+        try:
+            return self.repository.get_classification_reviews_for_connection(connection_id)
+        except Exception as error:
+            review_logger.warn(
+                f"Could not load classification reviews for connection {connection_id} "
+                f"(is sql/019_add_classification_reviews.sql applied?): {type(error).__name__}"
+            )
+            return {}
 
     def _dependencies(self, state: DiscoveryState) -> DiscoveryState:
         run_id = state["discovery_run_id"]
