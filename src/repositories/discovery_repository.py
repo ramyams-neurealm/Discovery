@@ -466,6 +466,150 @@ class DiscoveryRepository:
                 "message": message,
             })
 
+    # ------------------------------------------------------------------ #
+    # Phase 5: human review of classifications (remembered per column)
+    # ------------------------------------------------------------------ #
+
+    _REVIEW_COLUMNS = """
+                cls.classification_id,
+                obj.schema_name,
+                obj.object_name AS table_name,
+                col.column_name,
+                col.data_type,
+                cls.display_classification,
+                cls.sensitive_data_type,
+                cls.confidence,
+                cls.reason,
+                cls.needs_human_review,
+                cls.verification_status"""
+
+    def get_review_queue(self, run_id: UUID | str) -> list[dict[str, Any]]:
+        """Columns of one run that still need a person to confirm or correct them."""
+        query = text(f"""
+            SELECT {self._REVIEW_COLUMNS}
+            FROM demooc28.column_classifications AS cls
+            JOIN demooc28.discovered_columns AS col ON col.column_id = cls.column_id
+            JOIN demooc28.discovered_objects AS obj ON obj.object_id = col.object_id
+            WHERE cls.discovery_run_id = CAST(:run_id AS UUID)
+              AND cls.needs_human_review = TRUE
+            ORDER BY obj.schema_name, obj.object_name, col.ordinal_position
+        """)
+        with self.database.connect() as connection:
+            rows = connection.execute(query, {"run_id": str(run_id)}).mappings().all()
+        return [
+            {**dict(row), "confidence": int(round(float(row["confidence"] or 0) * 100))}
+            for row in rows
+        ]
+
+    def get_classification_for_review(
+        self, run_id: UUID | str, classification_id: int
+    ) -> dict[str, Any] | None:
+        """One classification of one run, with the run's connection (None if not found)."""
+        query = text(f"""
+            SELECT {self._REVIEW_COLUMNS},
+                run.connection_id
+            FROM demooc28.column_classifications AS cls
+            JOIN demooc28.discovery_runs AS run ON run.discovery_run_id = cls.discovery_run_id
+            JOIN demooc28.discovered_columns AS col ON col.column_id = cls.column_id
+            JOIN demooc28.discovered_objects AS obj ON obj.object_id = col.object_id
+            WHERE cls.discovery_run_id = CAST(:run_id AS UUID)
+              AND cls.classification_id = :classification_id
+        """)
+        with self.database.connect() as connection:
+            row = connection.execute(
+                query, {"run_id": str(run_id), "classification_id": classification_id}
+            ).mappings().first()
+        return dict(row) if row else None
+
+    def save_classification_review(
+        self,
+        run_id: UUID | str,
+        current: dict[str, Any],
+        decision: str,
+        display_classification: str,
+        sensitive_data_type: str | None,
+        note: str | None,
+    ) -> None:
+        """Remember a person's decision for this column and apply it to this run (one transaction)."""
+        remember = text("""
+            INSERT INTO demooc28.classification_reviews (
+                connection_id, schema_name, table_name, column_name, data_type,
+                decision, display_classification, sensitive_data_type, note,
+                ai_display_classification, ai_sensitive_data_type, source_run_id
+            ) VALUES (
+                :connection_id, :schema_name, :table_name, :column_name, :data_type,
+                :decision, :display_classification, :sensitive_data_type, :note,
+                :ai_display_classification, :ai_sensitive_data_type, CAST(:run_id AS UUID)
+            )
+            ON CONFLICT (connection_id, LOWER(schema_name), LOWER(table_name), LOWER(column_name))
+            DO UPDATE SET
+                data_type = EXCLUDED.data_type,
+                decision = EXCLUDED.decision,
+                display_classification = EXCLUDED.display_classification,
+                sensitive_data_type = EXCLUDED.sensitive_data_type,
+                note = EXCLUDED.note,
+                ai_display_classification = EXCLUDED.ai_display_classification,
+                ai_sensitive_data_type = EXCLUDED.ai_sensitive_data_type,
+                source_run_id = EXCLUDED.source_run_id,
+                updated_at = CURRENT_TIMESTAMP
+        """)
+        apply_now = text("""
+            UPDATE demooc28.column_classifications
+            SET display_classification = :display_classification,
+                sensitive_data_type = :sensitive_data_type,
+                is_sensitive = :is_sensitive,
+                needs_human_review = FALSE,
+                review_reason = :review_reason,
+                verification_status = :decision,
+                classifier_type = 'HUMAN_REVIEW'
+            WHERE discovery_run_id = CAST(:run_id AS UUID)
+              AND classification_id = :classification_id
+        """)
+        review_reason = (
+            "Confirmed by a person" if decision == "CONFIRMED" else "Corrected by a person"
+        ) + (f": {note}" if note else "")
+        with self.database.connect() as connection:
+            connection.execute(remember, {
+                "connection_id": current["connection_id"],
+                "schema_name": current["schema_name"],
+                "table_name": current["table_name"],
+                "column_name": current["column_name"],
+                "data_type": current.get("data_type"),
+                "decision": decision,
+                "display_classification": display_classification,
+                "sensitive_data_type": sensitive_data_type,
+                "note": note,
+                "ai_display_classification": current.get("display_classification"),
+                "ai_sensitive_data_type": current.get("sensitive_data_type"),
+                "run_id": str(run_id),
+            })
+            connection.execute(apply_now, {
+                "display_classification": display_classification,
+                "sensitive_data_type": sensitive_data_type,
+                "is_sensitive": display_classification != "PUBLIC",
+                "review_reason": review_reason,
+                "decision": decision,
+                "run_id": str(run_id),
+                "classification_id": current["classification_id"],
+            })
+
+    def get_classification_reviews_for_connection(
+        self, connection_id: int
+    ) -> dict[tuple[str, str, str], dict[str, Any]]:
+        """All remembered human decisions for one connection, keyed by lower-case schema/table/column."""
+        query = text("""
+            SELECT schema_name, table_name, column_name, data_type, decision,
+                   display_classification, sensitive_data_type, note
+            FROM demooc28.classification_reviews
+            WHERE connection_id = :connection_id
+        """)
+        with self.database.connect() as connection:
+            rows = connection.execute(query, {"connection_id": connection_id}).mappings().all()
+        return {
+            tuple(str(row[k] or "").strip().lower() for k in ("schema_name", "table_name", "column_name")): dict(row)
+            for row in rows
+        }
+
     def save_discovered_object(
         self,
         run_id: UUID | str,
@@ -687,10 +831,10 @@ class DiscoveryRepository:
                 :confidence,
                 :reason,
                 :needs_human_review,
-                'GPT_4O',
+                :classifier_type,
                 :classifier_version,
                 'SAMPLED_PROFILE',
-                'PROVISIONAL'
+                :verification_status
             )
             ON CONFLICT (discovery_run_id, column_id)
             DO UPDATE SET
@@ -723,6 +867,11 @@ class DiscoveryRepository:
         is_sensitive = payload.get("is_sensitive", display_classification != "PUBLIC")
         raw_reason = payload.get("reason")
         clean_reason = " ".join(str(raw_reason).split()).strip() if raw_reason else None
+        # A remembered human decision (Phase 5) is saved as such, not as a GPT answer.
+        verification_status = str(payload.get("verification_status") or "PROVISIONAL").upper()
+        classifier_type = (
+            "HUMAN_REVIEW" if verification_status in ("CONFIRMED", "CORRECTED") else "GPT_4O"
+        )
 
         with self.database.connect() as connection:
             classification_id = connection.execute(
@@ -736,7 +885,9 @@ class DiscoveryRepository:
                     "confidence": payload["confidence"],
                     "reason": clean_reason,
                     "needs_human_review": payload.get("needs_human_review", False),
+                    "classifier_type": classifier_type,
                     "classifier_version": classifier_version,
+                    "verification_status": verification_status,
                 },
             ).scalar_one()
 
@@ -2411,6 +2562,7 @@ class DiscoveryRepository:
                 cls.confidence,
                 cls.reason,
                 cls.needs_human_review,
+                cls.verification_status,
                 cp.masked_samples
             FROM demooc28.column_classifications AS cls
             JOIN demooc28.discovered_columns AS col
@@ -2449,6 +2601,7 @@ class DiscoveryRepository:
                 "confidence": confidence_pct,
                 "reason": row["reason"],
                 "needs_human_review": row["needs_human_review"],
+                "verification_status": row["verification_status"],
                 "sample": sample_preview,
                 "samples": samples,
             })

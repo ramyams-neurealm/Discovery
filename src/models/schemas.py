@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date
+from typing import Literal
 from uuid import UUID
 
 from pydantic import (
@@ -475,6 +476,23 @@ class ClassificationResult(BaseModel):
     confidence: float = Field(ge=0, le=1)
     needs_human_review: bool = False
     reason: str | None = None
+    # PROVISIONAL = AI answer; CONFIRMED / CORRECTED = decided by a person (Phase 5).
+    verification_status: str = "PROVISIONAL"
+
+
+class ReviewClassificationRequest(BaseModel):
+    """A person's decision on one column's classification."""
+
+    decision: Literal["CONFIRM", "CORRECT"]
+    display_classification: DisplayClassification | None = None
+    sensitive_data_type: str | None = Field(default=None, max_length=128)
+    note: str | None = Field(default=None, max_length=500)
+
+    @model_validator(mode="after")
+    def correction_needs_a_label(self) -> "ReviewClassificationRequest":
+        if self.decision == "CORRECT" and self.display_classification is None:
+            raise ValueError("display_classification is required when decision is CORRECT")
+        return self
 
 
 class ColumnClassificationItem(BaseModel):
